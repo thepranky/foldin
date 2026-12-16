@@ -302,7 +302,7 @@ def differences(first, second):
                    for n, _ in sorted(set(a) ^ set(b))}
         if changed:
             say("Formatting change", describe(changed.values()))
-        if links != linked:
+        if links != linked and (len(links) == len(linked) or {*links} != {*linked}):  # letter by letter only for the same words
             say("Link change", ", ".join(dict.fromkeys(x for x in linked if x)) or "link removed")
         if numbers != numbered:
             say("Numbering change")

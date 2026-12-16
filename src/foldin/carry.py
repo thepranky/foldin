@@ -338,14 +338,19 @@ def _carry_moved(out, gone, changes, base, base_paras, added, current):
         if para.in_table:
             table_rows.setdefault(next(para.element(base.stories[para.story]).iterancestors(W + "tr")), []).append(para.text)
     old |= {normalize(" | ".join(cells))[0] for cells in table_rows.values()}
+    likely = {}  # (the block, its words, did the old version have them, is it a row or table)
+    for row in blocks:
+        plain, paras = normalize(row[0])[0], _paras_of(row[1])
+        likely[id(row)] = (row, plain, plain in old, len(paras) > 1 or paras[0].in_table)
     for item in gone:
         text = " | ".join(row_of[item.row]) if item.row else base_paras[item.para_key].text
         # What stood in the old version word for word is another clause, however alike.
-        kinds = [row for row in blocks if (normalize(row[0])[0] not in old or normalize(row[0])[0] == normalize(text)[0]) and (len(_paras_of(row[1])) > 1 or _paras_of(row[1])[0].in_table) == bool(item.row)]
+        wanted = normalize(text)[0]
+        kinds = [row for row, plain, stood, cells in likely.values() if cells == bool(item.row) and (not stood or plain == wanted)]
         moved = nearest(text, kinds)
         if moved is None:
             continue
-        blocks.remove(moved)
+        del likely[id(moved)]
         wording, block, gap = moved
         now = _paras_of(block)[0]
         mine = nearest(text, [(i.text, i) for i in out.edits if isinstance(i, ParaInsert) and (i.kind == "row") == bool(item.row) and i.kind != "table"])
@@ -358,9 +363,9 @@ def _carry_moved(out, gone, changes, base, base_paras, added, current):
         place = (mine[1].story, mine[1].after_key)
         if place == gap and normalize(mine[0])[0] == normalize(wording)[0]:
             out.duplicates += 1
-            out.unplaced.extend(_unlike(mine[1], block, current))
         else:
             out.unplaced.append(Unplaced(item.input, item.author, now.story, now.key, mine[0], f"Move change by {item.author}", "the current version has moved it too" if same else "the current version has wording like it here"))
+        out.unplaced.extend(_unlike(mine[1], block, current))  # its footnotes and formatting too
 
 
 def _drop_returns(out, paras, current):

@@ -1026,7 +1026,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
             elif step.action == "insert":
                 people = set(c.inserted_by)
                 waiting.append((len(edits), name, copy_story, placed(step), "para", c.element(copy_story), [c], people.pop() if len(people) == 1 else None))
-            elif step.action == "row_insert":
+            elif step.action == "row_insert" and c.deleted_by is None:  # else put in and struck out again
                 waiting.append((len(edits), name, copy_story, step, "row", c.element, c.paras, c.inserted_by))
             elif step.action == "table_insert":
                 people = {row.inserted_by for row in c.rows}

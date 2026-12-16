@@ -237,6 +237,23 @@ class Again(TestCase):
         self.assertTrue(seller in accepted(result) or [u["snippet"] for u in result.report["unplaced"]] == [seller])
         self.assertNotEqual((result.report["inputs"][0]["status"], seller in accepted(result)), ("clean", False))
 
+    def test_a_new_footnote_in_a_clause_both_moved_is_reported(self):
+        base = docx(P(A), P(L), P(Y), P(Z), P(MORE))
+        mark = re.compile(r'<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r>')
+        copy = change(docx(P(A), P(Y), P(Z), P(L), P(MORE), footnotes=["Subject to clause nine."]), "word/document.xml",
+                      lambda xml: re.sub(rf"({re.escape(L[-20:])}.*?</w:r>)", lambda m: m[1] + mark.search(xml)[0], mark.sub("", xml), count=1))
+        self.assertEqual(len(list(part(copy).iter(W + "footnoteReference"))), 1)
+        for now in ([A, Y, Z, L.replace("30", "45"), MORE], [A, Y, Z, MORE, L]):
+            result = merge(base, ("Anne", copy), current=docx(*map(P, now)))
+            self.assertIn("Subject to clause nine.", [u["snippet"] for u in result.report["unplaced"]])
+
+    def test_a_new_row_that_is_struck_out_stays_out(self):
+        rows = (("Alpha goods", "1"), ("Beta goods", "2"))
+        dead = (f'<w:tr><w:trPr><w:ins {by("Anne")}/><w:del {by("Ben")}/></w:trPr>'
+                f'<w:tc><w:tcPr/>{struck("Old goods", "Ben")}</w:tc><w:tc><w:tcPr/>{struck("9", "Ben")}</w:tc></w:tr>')
+        result = merge(page(A, table(*rows), Z), ("Anne", page(A, table(*rows).replace("</w:tbl>", dead + "</w:tbl>"), Z)))
+        self.assertEqual((len(list(part(result.docx).iter(W + "tr"))), result.report["inputs"][0]["placed"]), (2, 0))
+
     def test_a_moved_row_is_not_lost_to_one_like_it(self):
         rows = [("Goods delivered to the main warehouse", "100 pounds each month"), ("Support given by telephone in hours", "200 pounds each month"),
                 ("Spares kept ready at the depot", "300 pounds each month")]
