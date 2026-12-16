@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <img src="assets/logo.svg" alt="Foldin: scrambled eggs in a pan" width="180">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/thepranky/foldin/main/assets/logo-dark.svg">
+    <img src="https://raw.githubusercontent.com/thepranky/foldin/main/assets/logo.svg" alt="Foldin: scrambled eggs in a pan" width="180">
   </picture>
 </p>
 
@@ -12,7 +12,7 @@ You send a Word document to six people. Six marked-up copies come back. Foldin f
 - **Finds the version each copy was made from**, so an old copy doesn't undo later changes.
 - **Works with or without Track Changes.** If somebody just typed, Foldin works out what they changed.
 - **Shows every clash.** When two people change the same words, both wordings go in, with a comment saying who wrote what.
-- **Never drops a change silently.** Anything it can't carry is named in a comment and in the report.
+- **Tells you what it couldn't do.** A change it can't carry is named in a comment and in the report.
 - **Uses no AI.** The same files always give the same result, and nothing leaves your machine.
 
 ## Use it
@@ -20,7 +20,7 @@ You send a Word document to six people. Six marked-up copies come back. Foldin f
 Python 3.12 or later.
 
 ```
-pip install git+https://github.com/thepranky/foldin
+pip install foldin
 ```
 
 ```
@@ -31,7 +31,9 @@ foldin merge current.docx anne.docx:Anne ben.docx:Ben --version v1.docx --out me
 
 The command prints a report. It exits with 0 when everything went in cleanly, 1 when a person needs to look at something, and 2 on an error. If it can't tell which version a copy came from, it stops and lists the candidates. Answer with `--base anne.docx=v1.docx`.
 
-`foldin changes v1.docx anne.docx` lists what one copy changed.
+`--out` is never allowed to be one of the files being merged.
+
+`foldin changes v1.docx anne.docx` lists what one copy changed, with the words before and after.
 
 ### From Python
 
@@ -50,7 +52,11 @@ result.report  # what went in, what clashed, what couldn't be placed
 
 ### From an AI agent
 
-[`skills/foldin`](skills/foldin/SKILL.md) is a skill that tells an agent how to run a merge and talk you through the clashes. Copy the folder into your agent's skills folder.
+[The Foldin skill](https://github.com/thepranky/foldin/blob/main/skills/foldin/SKILL.md) tells an agent how to run a merge and talk you through the clashes. It follows the [Agent Skills](https://agentskills.io) format, so the same folder works in Claude, Codex and other agents that can run commands.
+
+- **Claude Code:** `/plugin marketplace add thepranky/foldin`, then `/plugin install foldin@foldin`
+- **Codex:** `$skill-installer install https://github.com/thepranky/foldin/tree/main/skills/foldin`
+- **Anything else:** copy `skills/foldin` into your agent's skills folder.
 
 ## What a clash looks like
 
@@ -74,7 +80,7 @@ Words, comments and replies, formatting, indents, spacing, styles, list levels, 
 
 ## How well it works
 
-[The benchmark](benchmark/README.md) builds fictional agreements of 5 to 65 pages with planted changes, so the right answer is known. On 100 agreements that were not used while building Foldin (seeds 301 to 305):
+[The benchmark](https://github.com/thepranky/foldin/blob/main/benchmark/README.md) builds fictional agreements of 5 to 65 pages with planted changes, so the right answer is known. On 100 agreements that were not used while building Foldin (seeds 301 to 305):
 
 | | One version sent out | Several versions out |
 |---|---|---|
@@ -92,7 +98,8 @@ The same people wrote Foldin and the benchmark, and the agreements are generated
 ## Limits
 
 - **It hasn't been tested in Microsoft Word itself.** The tests check the file's structure and open it in LibreOffice. Please report any file Word complains about.
-- `.docx` only.
+- `.docx` only, and no macros.
+- Comments that a copy resolved or deleted stay as they were. The report counts them (`comments_resolved`, `comments_removed`), and no comment is added to the document. The same goes for changes to nothing but spaces, tabs or line breaks (`spacing`).
 - Images, equations, page setup, table columns, style definitions and new text boxes are reported, not carried.
 - A style, list or bookmark that the current version doesn't have is reported, not added.
 - A clause moved with Track Changes goes in as a deletion and an insertion.
@@ -114,4 +121,4 @@ Some tests need LibreOffice (`soffice`) and are skipped without it. Use invented
 
 ## Licence
 
-[MIT](LICENSE)
+[MIT](https://github.com/thepranky/foldin/blob/main/LICENSE)

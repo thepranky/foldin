@@ -13,7 +13,6 @@ from __future__ import annotations
 import hashlib
 import io
 import posixpath
-import zipfile
 from dataclasses import dataclass, field
 
 from foldin.reading import (
@@ -22,6 +21,7 @@ from foldin.reading import (
     MARKS,
     MC,
     W14,
+    Archive,
     W,
     story_paragraphs,
     text_boxes,
@@ -83,7 +83,7 @@ class Package:
     """The parts of a .docx that paragraphs refer to."""
 
     def __init__(self, raw):
-        self.archive = zipfile.ZipFile(io.BytesIO(raw))
+        self.archive = Archive(io.BytesIO(raw))
         self.names = set(self.archive.namelist())
         self._rels, self._hashes, self._style_layouts, self._toggles = {}, {}, {}, {}
         self.numbering = self._root("word/numbering.xml")

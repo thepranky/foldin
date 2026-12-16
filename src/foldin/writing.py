@@ -46,7 +46,20 @@ from foldin.changes import (
     wrappers,
 )
 from foldin.formatting import change_paragraph, change_run, set_run
-from foldin.reading import AUTOMATIC_FIELDS, DELETIONS, MC, NOTES, W14, W15, W_NS, W, find_path, read_docx, walk
+from foldin.reading import (
+    AUTOMATIC_FIELDS,
+    DELETIONS,
+    MC,
+    NOTES,
+    W14,
+    W15,
+    W_NS,
+    Archive,
+    W,
+    find_path,
+    read_docx,
+    walk,
+)
 
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -328,16 +341,18 @@ class _Writer:
         # Which inputs each new revision belongs to; the merge check accepts one input's revisions at a time.
         self.owners, self.owning = {}, set()
         self.view = read_docx(raw)
-        self.archive = zipfile.ZipFile(io.BytesIO(raw))
+        self.archive = Archive(io.BytesIO(raw))
         self.names = self.archive.namelist()
         self.trees = {}
         self.paras, self.elements, self.stories = {}, {}, {}
+        children = {}
+        plan.notes = {}
         for name, story in self.view.stories.items():
             tree = self._tree(story.part)
             self.stories[name] = story
             for para in story.paras:
                 self.paras[para.key] = para
-                self.elements[para.key] = find_path(tree, para.element_path)
+                self.elements[para.key] = find_path(tree, para.element_path, children)
         self.comments = self._tree("word/comments.xml", create="comments")
         self.extended = self._tree("word/commentsExtended.xml", create="extended")
         ids = [int(v) for tree in self.trees.values() for v in tree.xpath("//@w:id", namespaces={"w": W_NS}) if v.lstrip("-").isdigit()]
@@ -496,8 +511,10 @@ class _Writer:
     def _note_beside(self, lines, story, para_key=None):
         """A note of ours at the end of a body paragraph, after any field that ends it."""
         element, where = self._beside(story, para_key)
+        lines = [where + lines[0], *lines[1:]]
         if element is not None:
-            element.extend(self._markers(self._signed_comment([where + lines[0], *lines[1:]])))
+            element.extend(self._markers(self._signed_comment(lines)))
+        return lines
 
     # Screening --------------------------------------------------------
 
@@ -827,12 +844,13 @@ class _Writer:
         lines = collision_note(authors, [whole(v) for v in versions], current_text=whole(span_text) if collision.against_current else None,
                                deletion=collision.start != collision.end)
         if collision.story != "body":
-            self._note_beside(lines, collision.story)
+            self.plan.notes[id(collision)] = self._note_beside(lines, collision.story)
             return
         if not whole_clause and not para.in_table and None in versions and any(versions) and any(isinstance(m, ParaDelete) for m in collision.members):
             lines[0] += " If you leave it out, delete the empty line too."
         for author, earlier in self._movers(collision, para.text):
             lines[0] += f" {author} moved this clause, so it is also in its new place{', with its earlier wording' if earlier else ''}. Keep only one of the two."
+        self.plan.notes[id(collision)] = lines
         comment_id = self._signed_comment(lines)
         start, end, reference = self._markers(comment_id)
         if new:
@@ -1031,7 +1049,7 @@ class _Writer:
                 element = element.getparent()
         return element, "before" if item.before or item.after_key is None else "after"
 
-    def apply_inserts(self, story, items, *, collision=False):
+    def apply_inserts(self, story, items, *, collision=None):
         inserted, last = [], {}
         for item in items:
             anchor, where = self._insert_anchor(story, item)  # one may be inside a content control and the next just after it
@@ -1056,8 +1074,9 @@ class _Writer:
                 inserted.sort(key=position.get)
             said = [i for i in items if i.text.strip()]
             lines = collision_note([i.author for i in said], [i.text for i in said], added=True)
+            self.plan.notes[id(collision)] = lines
             if story != "body":
-                self._note_beside(lines, story)
+                self.plan.notes[id(collision)] = self._note_beside(lines, story)
                 return
             comment_id = self._signed_comment(lines)
             start, end, reference = self._markers(comment_id)
@@ -1148,7 +1167,7 @@ class _Writer:
             self.apply_inserts(story, items)
         for collision in self.plan.collisions:
             if collision.members and isinstance(collision.members[0], ParaInsert):
-                self.apply_inserts(collision.story, collision.members, collision=True)
+                self.apply_inserts(collision.story, collision.members, collision=collision)
         self.mark_deleted_rows()
         self.copy_to_fallbacks()
         self.renumber_split_changes()

@@ -1,4 +1,7 @@
-"""Command line for the merge engine: ``foldin merge`` and ``foldin changes``."""
+"""Command line for the merge engine: ``foldin merge`` and ``foldin changes``.
+
+What it found goes to stdout as JSON. Every problem goes to stderr as JSON, with exit code 2.
+"""
 
 from __future__ import annotations
 
@@ -6,57 +9,123 @@ import argparse
 import json
 import sys
 from datetime import datetime, timezone
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-from foldin import MergeInput, combine
-from foldin.changes import changes_for
+from foldin import MergeInput, _read, combine
+from foldin.changes import (
+    Edit,
+    Format,
+    Layout,
+    NoteDelete,
+    NoteInsert,
+    ParaDelete,
+    ParaInsert,
+    Unsupported,
+    changes_for,
+    unplaced_change,
+)
 from foldin.errors import MergeError
-from foldin.reading import read_docx
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise MergeError("usage", f"{message}. See {self.prog} --help.")
 
 
 def _copy(value):
-    path, _, author = value.rpartition(":")
-    return (Path(path), author) if path and not Path(value).exists() else (Path(value), Path(value).stem)
+    """(path, name) from ``FILE:NAME``. File names may hold colons themselves."""
+    path, colon, author = value.rpartition(":")
+    if Path(value).exists() or not colon or not (Path(path).is_file() or path.lower().endswith(".docx")):
+        return Path(value), Path(value).stem
+    if not author.strip():
+        raise MergeError("invalid", f"{value}: give the person's name after the colon.")
+    return Path(path), author.strip()
+
+
+def _same(one, other):
+    return one.resolve() == other.resolve() or one.exists() and other.exists() and one.samefile(other)
+
+
+def _pick(wanted, paths, answer):
+    """Which of ``paths`` somebody means: the path as they typed it before, or a file name only one of them has."""
+    found = [i for i, path in enumerate(paths) if wanted == str(path)] or [i for i, path in enumerate(paths) if wanted == path.name]
+    if len(found) != 1:
+        raise MergeError("invalid", f"--base {answer}: {'several files are' if found else 'no file is'} called {wanted or 'that'}. "
+                                    "Give a copy, then =, then a version, each as you typed it in this command.")
+    return found[0]
 
 
 def _merge(args):
-    versions = {path.name: path.read_bytes() for path in [*args.version, args.current]}
-    if len(versions) != len(args.version) + 1:
+    paths = [*args.version, args.current]
+    versions = {path.name: path.read_bytes() for path in paths}
+    if len(versions) != len(paths):
         raise MergeError("invalid", "Give each version a different file name.")
     copies = [_copy(value) for value in args.copies]
+    for path in [*paths, *(path for path, _ in copies)]:
+        if _same(path, args.out):
+            raise MergeError("invalid", f"--out would overwrite {path}. Give it a new file name.")
+    if args.out.is_dir() or not args.out.absolute().parent.is_dir():
+        raise MergeError("invalid", f"--out {args.out}: give a file name in a folder that exists.")
     bases = {}
     for answer in args.base:
-        name, _, version = answer.rpartition("=")
-        if name not in {path.name for path, _ in copies} or version not in versions:
-            raise MergeError("invalid", f"--base {answer}: give a copy's file name, then =, then a version's file name.")
-        bases[name] = version
-    inputs = [MergeInput(path.name, path.read_bytes(), author, bases.get(path.name)) for path, author in copies]
+        name, _, base = answer.rpartition("=")
+        bases[_pick(name, [path for path, _ in copies], answer)] = paths[_pick(base, paths, answer)].name
+    inputs = [MergeInput(path.name, path.read_bytes(), author, bases.get(i)) for i, (path, author) in enumerate(copies)]
     when = args.when or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    result = combine((args.current.name, args.current.read_bytes()), inputs, versions, when=when, title=args.current.name, signed=args.signed)
+    result = combine((args.current.name, versions[args.current.name]), inputs, versions, when=when, title=args.current.name, signed=args.signed)
     args.out.write_bytes(result.docx)
     print(json.dumps(result.report, indent=2, ensure_ascii=False))
     return 1 if result.report["collisions"] or result.report["unplaced"] else 0
 
 
+def _row(item, paras):
+    """One change, as the words before and after and the paragraph it is in."""
+    text = paras.get(getattr(item, "para_key", None) or getattr(item, "after_key", None), "")
+    row = {"author": getattr(item, "author", None), "paragraph": text, "old": "", "new": ""}
+    if isinstance(item, Edit) and not item.relink:
+        return {"kind": "edit", **row, "old": text[item.start:item.end], "new": item.text}
+    if isinstance(item, ParaInsert):
+        kind = {"para": "new clause", "row": "new table row", "table": "new table"}[item.kind]
+        return {"kind": kind, **row, "new": item.text, "place": "before paragraph" if item.before else "after paragraph"}
+    if isinstance(item, ParaDelete):
+        return {"kind": "deleted table row" if item.row else "deleted clause", **row, "old": text}
+    if isinstance(item, (Edit, Format, Layout, NoteInsert, NoteDelete)):
+        change = unplaced_change(item, text[item.start:item.end] if isinstance(item, Edit) else "")
+        kind = change.reason.removesuffix(f" by {item.author}").lower()
+        words = "old" if isinstance(item, NoteDelete) else "new" if isinstance(item, NoteInsert) else "words"
+        return {"kind": kind, **row, words: change.wording, **({"detail": change.detail} if change.detail else {})}
+    if isinstance(item, Unsupported):
+        return {"kind": item.description.lower(), **row, "words": item.wording, **({"detail": item.detail} if item.detail else {}), "can_be_merged": False}
+    return {"kind": "reply" if item.parent_key else "comment", **row, "author": item.ref.author, "on": text[item.start:item.end], "new": item.ref.text}
+
+
 def _changes(args):
-    found = changes_for(0, read_docx(args.base.read_bytes()), read_docx(args.copy.read_bytes()), author=args.author or args.copy.stem, signed=args.signed)
-    rows = [{"kind": type(e).__name__, "author": e.author, "text": getattr(e, "text", "")} for e in found.edits]
-    rows += [{"kind": "Comment", "author": c.ref.author, "text": c.ref.text} for c in found.comments]
-    rows += [{"kind": "NotCarried", "reason": u.description, "text": u.wording} for u in found.unsupported]
+    base = _read(args.base.read_bytes(), args.base.name)
+    author = args.author or args.copy.stem
+    found = changes_for(0, base, _read(args.copy.read_bytes(), args.copy.name), author=author, signed=args.signed)
+    paras = {p.key: p.text for story in base.stories.values() for p in story.paras}
+    rows = [_row(item, paras) for item in [*found.edits, *found.others, *found.comments, *found.unsupported]]
+    for row in rows:
+        row["author"] = row["author"] or author
     print(json.dumps({"changes": rows, "ignored": found.ignored}, indent=2, ensure_ascii=False))
     return 0
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(prog="foldin", description="Merge returned Word copies onto the current version of a document.")
+def _parser():
+    parser = _Parser(prog="foldin", description="Merge returned Word copies onto the current version of a document.")
+    try:
+        parser.add_argument("--version", action="version", version=f"foldin {version('foldin')}")
+    except PackageNotFoundError:
+        pass  # run from the source folder
     commands = parser.add_subparsers(dest="command", required=True)
     merge = commands.add_parser("merge", help="Merge copies. Exits 1 when something needs a person, 2 on an error.")
     merge.add_argument("current", type=Path)
-    merge.add_argument("copies", nargs="+", metavar="COPY[:AUTHOR]")
+    merge.add_argument("copies", nargs="+", metavar="COPY[:NAME]", help="A returned copy and who sent it. Without a name, the file name is used.")
     merge.add_argument("--version", type=Path, action="append", default=[], help="An earlier version the copies may be based on. Repeatable.")
-    merge.add_argument("--base", action="append", default=[], metavar="COPY=VERSION", help="Which version a copy was made from, by file name, when it can't be told. Repeatable.")
-    merge.add_argument("--out", type=Path, required=True)
-    merge.add_argument("--when", help="Timestamp for the tracked changes, so a run can be repeated exactly.")
+    merge.add_argument("--base", action="append", default=[], metavar="COPY=VERSION", help="Which version a copy was made from, when it can't be told. Repeatable.")
+    merge.add_argument("--out", type=Path, required=True, help="Where to write the merged file. Never one of the files being merged.")
+    merge.add_argument("--when", help="Timestamp for the tracked changes, such as 2026-12-01T09:00:00Z, so a run can be repeated exactly.")
     merge.set_defaults(run=_merge)
     changes = commands.add_parser("changes", help="List what a copy changed, including what a merge can't carry.")
     changes.add_argument("base", type=Path)
@@ -65,13 +134,23 @@ def main(argv=None):
     changes.set_defaults(run=_changes)
     for command in (merge, changes):
         command.add_argument("--signed", default="Foldin", help="The name on the engine's own notes. Keep it the same from one merge to the next.")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")  # the report quotes documents, which a Windows code page may not hold
     try:
+        args = _parser().parse_args(argv)
         return args.run(args)
     except MergeError as error:
-        print(json.dumps({"error": error.code, "message": error.message, **getattr(error, "details", {})}), file=sys.stderr)
+        said = {"error": error.code, "message": error.message, **error.details}
     except OSError as error:
-        print(json.dumps({"error": "file", "message": str(error)}), file=sys.stderr)
+        said = {"error": "file", "message": f"{error.filename}: {error.strerror}" if error.filename else str(error)}
+    except Exception as error:  # exit code 1 means a merge that needs a look, so a fault must never end that way
+        said = {"error": "internal", "message": f"Foldin failed on these files: {type(error).__name__}: {error}"}
+    print(json.dumps(said, ensure_ascii=False), file=sys.stderr)
     return 2
 
 

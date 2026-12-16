@@ -945,8 +945,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
                 looks = _Looks(base, base_story, b), _Looks(copy, copy_story, c)
                 found, skipped = _pair_edits(input, pairing, author, *looks)
                 automatic += skipped
-                breaks = [[ch for ch in text if ch in "\n\t"] for text in (b.text, c.text)]
-                spacing += nb == nc and breaks[0] != breaks[1]
+                spacing += nb == nc and len({"".join(QUOTES.get(ch, ch) for ch in text) for text in (b.text, c.text)}) > 1
                 if c.key in clashes:
                     found = _alternatives(found)
                 keep(found + _look_changes(input, pairing, *looks, author), c.text)

@@ -10,7 +10,6 @@ unplaced: never silently dropped.
 from __future__ import annotations
 
 import io
-import zipfile
 from dataclasses import replace
 
 from foldin.changes import (
@@ -35,6 +34,7 @@ from foldin.reading import (
     DELETIONS,
     INSERTIONS,
     NOTES,
+    Archive,
     W,
     automatic_nodes,
     read_docx,
@@ -50,7 +50,7 @@ REL_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}i
 
 
 def _revision_ids(raw):
-    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+    with Archive(io.BytesIO(raw)) as archive:
         return {node.get(W + "id") for _, _, root in story_parts(archive) for node in root.iter(*REVISIONS)}
 
 
@@ -62,7 +62,7 @@ class _Output:
         self.paragraphs_gone = set()  # those whose paragraph mark is newly struck out too
         self.old_ids = old_ids
         self.package, self.paragraphs, self.parts, self.rows, self.note_texts = Package(raw), {}, {}, [], {}
-        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        with Archive(io.BytesIO(raw)) as archive:
             ours, self.notes = set(), []
             if "word/comments.xml" in archive.namelist():
                 from lxml import etree

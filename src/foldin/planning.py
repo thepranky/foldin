@@ -52,6 +52,8 @@ class MergePlan:
     owners: dict = field(default_factory=dict)
     # Identity of a change -> every input that made it, when several did. It is written once, in all their names.
     shared: dict = field(default_factory=dict)
+    # id() of a collision -> the lines of its note, filled in by the writer.
+    notes: dict = field(default_factory=dict)
 
     def made_by(self, item):
         return {item.input} | self.shared.get(_identity(item), set())

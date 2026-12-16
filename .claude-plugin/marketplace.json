@@ -1,0 +1,7 @@
+{
+  "name": "foldin",
+  "owner": {"name": "The Foldin authors"},
+  "plugins": [
+    {"name": "foldin", "source": "./", "description": "Merge marked-up Word copies into one document, as tracked changes, and explain the clashes"}
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "name": "foldin",
+  "version": "0.1.0",
+  "description": "Merge marked-up Word copies into one document, as tracked changes, and explain the clashes",
+  "license": "MIT",
+  "repository": "https://github.com/thepranky/foldin"
+}

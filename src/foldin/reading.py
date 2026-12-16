@@ -31,11 +31,13 @@ MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 
 NOT_WORD = "Only Word documents can be combined."
 UNREADABLE = "This file couldn't be opened."
+OLD_OR_LOCKED = "This file is password-protected, or saved in the old .doc format."
 OLE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 # Uploads are untrusted: limit how far a package may expand, as previews do.
 MAX_ENTRIES = 2000
 MAX_EXPANDED_BYTES = 256 * 1024 * 1024
 MAX_RATIO = 200
+MAX_PARAGRAPHS = 50_000
 
 # Elements whose contents are never paragraph text: properties, drawings, field codes.
 SKIP = {W + "pPr", W + "rPr", W + "sdtPr", W + "instrText", W + "delInstrText", W + "drawing", W + "pict",
@@ -102,23 +104,30 @@ class Para:
         return self.mark_deleted_by is not None and not self.text
 
     def element(self, story):
-        return find_path(story.root.getroottree(), self.element_path)
+        return story.elements[self.index]
 
 
-def path_of(element):
-    """Where an element is in its part: the position of each ancestor among its siblings."""
+def path_of(element, places):
+    """Where an element is in its part: the position of each ancestor among its siblings.
+
+    ``places`` remembers those positions, since looking one up in a long document means counting from the start.
+    """
     out = []
-    while element.getparent() is not None:
-        out.append(element.getparent().index(element))
-        element = element.getparent()
+    while (parent := element.getparent()) is not None:
+        if parent not in places:
+            places[parent] = {child: at for at, child in enumerate(parent)}
+        out.append(places[parent][element])
+        element = parent
     return tuple(reversed(out))
 
 
-def find_path(tree, path):
-    """The element at ``path`` (from ``path_of``) in a parse of the same part."""
+def find_path(tree, path, children):
+    """The element at ``path`` (from ``path_of``) in a parse of the same part. ``children`` remembers lists of children."""
     element = tree.getroot()
     for position in path:
-        element = element[position]
+        if element not in children:
+            children[element] = list(element)
+        element = children[element][position]
     return element
 
 
@@ -128,6 +137,7 @@ class Story:
     part: str
     paras: list
     root: object = None
+    elements: list = field(default_factory=list)  # of each paragraph, in the same order
 
 
 @dataclass
@@ -249,7 +259,7 @@ def automatic_nodes(root):
     return out
 
 
-def _read_paragraph(paragraph, story, index, anchors, automatic=frozenset()):
+def _read_paragraph(paragraph, story, index, anchors, automatic=frozenset(), path=()):
     key = f"{story}:{index}"
     text, original, inserted_by, in_revision, deleted, formats, auto, runs, notes = [], [], [], [], [], [], [], [], []
     offset = 0
@@ -291,7 +301,7 @@ def _read_paragraph(paragraph, story, index, anchors, automatic=frozenset()):
     in_table = any(a.tag == W + "tc" for a in paragraph.iterancestors())
     return Para(key=key, story=story, index=index, text="".join(text), original="".join(original), inserted_by=inserted_by,
                 deleted=[DeletedSpan(o, t, a, d) for o, t, a, d, _ in deleted], in_revision=in_revision, numbered=numbered,
-                element_path=path_of(paragraph), formats=formats, runs=runs, notes=notes, automatic=auto, in_table=in_table, objects=objects,
+                element_path=path, formats=formats, runs=runs, notes=notes, automatic=auto, in_table=in_table, objects=objects,
                 mark_deleted_by=mark.get(W + "author", "") if mark is not None else None,
                 style=_value(paragraph.find(W + "pPr"), "pStyle"), level=_value(paragraph.find(f"{W}pPr/{W}numPr"), "ilvl"),
                 list_number=_value(paragraph.find(f"{W}pPr/{W}numPr"), "numId") or None)
@@ -320,6 +330,14 @@ def run_format(run):
             _value(properties, "position"))
 
 
+class Archive(zipfile.ZipFile):
+    """A package read in small steps: reading a part at once expands all of it, whatever size it says it is."""
+
+    def read(self, name, pwd=None):
+        with self.open(name, "r", pwd) as part:
+            return b"".join(iter(lambda: part.read(1 << 16), b""))
+
+
 def _parse(archive, name):
     try:
         root = etree.fromstring(archive.read(name), parser=etree.XMLParser(resolve_entities=False, huge_tree=True))
@@ -334,15 +352,15 @@ def _parse(archive, name):
 def open_package(raw):
     if raw[:8] == OLE_SIGNATURE:
         # Password-protected .docx files and legacy .doc files are OLE containers.
-        raise MergeError("unreadable", UNREADABLE, 400)
+        raise MergeError("unreadable", OLD_OR_LOCKED, 400)
     try:
-        archive = zipfile.ZipFile(io.BytesIO(raw))
+        archive = Archive(io.BytesIO(raw))
     except zipfile.BadZipFile as error:
         raise MergeError("not_word", NOT_WORD, 400) from error
     if "word/document.xml" not in archive.namelist():
         raise MergeError("not_word", NOT_WORD, 400)
     entries = archive.infolist()
-    # Reads stop at each entry's declared size, so the declared sizes bound memory.
+    # ``Archive`` stops reading at each entry's declared size, so the declared sizes bound memory.
     if len(entries) > MAX_ENTRIES or sum(e.file_size for e in entries) > MAX_EXPANDED_BYTES \
             or any(e.file_size > 1024**2 and e.file_size > MAX_RATIO * max(1, e.compress_size) for e in entries):
         raise MergeError("unreadable", UNREADABLE, 400)
@@ -371,7 +389,7 @@ def story_parts(archive):
 
 
 def _check_ids(root):
-    for node in root.iter(W + "p"):
+    for node in root.iter(W + "p", W + "tr"):
         for name in ("paraId", "textId"):
             int(node.get(W14 + name, "0"), 16)
 
@@ -414,9 +432,12 @@ def read_docx(raw: bytes) -> DocView:
 def _read_docx(raw):
     with open_package(raw) as archive:
         stories, anchors = {}, []
+        if any("macroEnabled" in (node.get("ContentType") or "") for node in _parse(archive, "[Content_Types].xml")):
+            raise MergeError("not_word", "Documents with macros can't be combined. Save this one as .docx first.", 400)
         for name in archive.namelist():
             if name in {"[Content_Types].xml", "word/styles.xml", "word/numbering.xml"} or re.fullmatch(r"word/_rels/[^/]+\.rels", name):
                 _parse(archive, name)  # these are copied or added to later, so find out now if they are damaged
+        places, count = {}, 0
         for name, part, root in story_parts(archive):
             if name == "body" and root.tag != W + "document":
                 raise MergeError("unreadable", UNREADABLE, 400)  # such as Strict Open XML, which names everything differently
@@ -425,8 +446,12 @@ def _read_docx(raw):
             _check_ids(root)
             _moves_as_edits(root)
             automatic = automatic_nodes(root)
-            paras = [_read_paragraph(p, name, i, anchors, automatic) for i, p in enumerate(story_paragraphs(root))]
-            stories[name] = Story(name=name, part=part, paras=paras, root=root)
+            elements = list(story_paragraphs(root))
+            count += len(elements)
+            if count > MAX_PARAGRAPHS:
+                raise MergeError("too_long", f"This document has more than {MAX_PARAGRAPHS:,} paragraphs.", 400)
+            paras = [_read_paragraph(p, name, i, anchors, automatic, path_of(p, places)) for i, p in enumerate(elements)]
+            stories[name] = Story(name=name, part=part, paras=paras, root=root, elements=elements)
         comments = _comments(archive)
     lengths = {p.key: len(p.text) for story in stories.values() for p in story.paras}
     starts = {}

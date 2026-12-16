@@ -706,7 +706,7 @@ class EngineTests(TestCase):
         unrelated = docx(P("Minutes of the board meeting."), P("Present: the directors."))
         with self.assertRaises(MergeError) as caught:
             combine(("v3", v3), [MergeInput("m.docx", unrelated, "Partner")], {"v2": v2, "v3": v3}, when=WHEN, title="the SPA")
-        self.assertEqual((caught.exception.code, caught.exception.message), ("not_a_copy", "This file isn't a copy of the SPA."))
+        self.assertEqual((caught.exception.code, caught.exception.message), ("not_a_copy", "m.docx isn't a copy of the SPA."))
 
     def test_engine_imports_no_provider_code(self):
         import ast
