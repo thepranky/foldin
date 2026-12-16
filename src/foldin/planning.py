@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 
 from foldin.changes import (
     PLAIN,
+    SENTENCE_WORDS,
     Collision,
     Edit,
     Format,
@@ -24,10 +25,14 @@ from foldin.changes import (
     near,
     normalize,
     para_index,
+    similarity,
     unplaced_change,
 )
 from foldin.formatting import Setting, appearance, describe
 from foldin.reading import W
+
+# A clause taken out in one place and put in elsewhere is a move when the two are at least this much alike.
+MOVED_SIMILARITY = 0.75
 
 
 @dataclass
@@ -74,7 +79,62 @@ def _identity(item):
         return ("no note", item.note_story)
     if isinstance(item, ParaDelete):
         return ("delete", item.story, item.para_key)
-    return ("insert", item.story, item.after_key, item.kind, item.before, normalize(item.text)[0])
+    return ("insert", item.story, item.after_key, item.kind, item.before, normalize(item.text)[0], item.nth)
+
+
+def _tell_apart(changesets):
+    """Number the new lines that read alike, so that only lines that are the same one count as made by several people.
+
+    A long clause is the same one wherever it stands among the new ones. A short
+    line, such as "[Reserved]", is the same one only under the same new line, or
+    when it carries the same person's name.
+    """
+    kept = {}  # what it says and where -> [(number, author, the line above)]
+    for changes in changesets:
+        used, above = set(), {}
+        for position, item in enumerate(changes.edits):
+            if not isinstance(item, ParaInsert):
+                continue
+            same = _identity(replace(item, nth=0))
+            gap = (item.story, item.after_key, item.before, item.depth)
+            over = above.get(gap)
+            rows = kept.setdefault(same, [])
+            long = item.kind != "para" or len(item.text.split()) >= SENTENCE_WORDS
+            nth = next((n for n, who, under in rows if (same, n) not in used and (long or who == item.author or under == over)), None)
+            if nth is None:
+                nth = len(rows)
+                rows.append((nth, item.author, over))
+            used.add((same, nth))
+            above[gap] = (*same, nth)
+            changes.edits[position] = replace(item, nth=nth)
+
+
+def _moved_to(changes, para):
+    """Where a copy puts a clause it took out of ``para``: the new clause that says the same, or nearly, and isn't beside the old place."""
+    def alike(item):
+        if normalize(item.text)[0] == normalize(para.text)[0]:
+            return 2.0
+        beside = para_index(item.after_key) in {para.index, para.index - 1}
+        return 0.0 if beside or len(para.text.split()) < SENTENCE_WORDS else similarity(para.text, item.text)
+
+    rows = [(alike(i), i) for i in changes if isinstance(i, ParaInsert) and i.kind == "para" and i.story == para.story]
+    best = max(rows, key=lambda row: row[0], default=(0.0, None))
+    return best[1] if para.text.strip() and best[0] >= MOVED_SIMILARITY else None
+
+
+def _split_moves(placed, changesets, shared_by, paras):
+    """One clause taken out by several people who don't agree where it goes, if anywhere: (what is left of ``placed``, the clashes)."""
+    by_input = {c.input: c for c in changesets}
+    rest, found = [], []
+    for item in placed:
+        people = shared_by(item) if isinstance(item, ParaDelete) and not item.row else [item]
+        places = {_identity(to) if (to := _moved_to(by_input[m.input].edits, paras[m.para_key])) is not None else None for m in people} if len(people) > 1 else {None}
+        if len(places) > 1:
+            found.append(Collision(item.story, item.para_key, 0, len(paras[item.para_key].text), sorted(people, key=lambda m: m.input), False,
+                                   tuple(dict.fromkeys(m.author for m in people))))
+        else:
+            rest.append(item)
+    return rest, found
 
 
 def _overlap(text, a, b):
@@ -365,6 +425,7 @@ def plan(current, changesets, inputs) -> MergePlan:
     order = {name: position for position, name in enumerate(current.stories)}
     paras = {p.key: p for story in current.stories.values() for p in story.paras}
     _same_spot(changesets, paras)
+    _tell_apart(sorted(changesets, key=lambda c: c.input))
     depth_of = lambda key: sum(1 for a in paras[key].element(current.stories[paras[key].story]).iterancestors() if a.tag == W + "tbl")  # noqa: E731
     kept_rows = list(_keep_rows(changesets, depth_of))
     edits, collisions, comments, unplaced, others, links, seen, shared, twins = [], [], [], [], [], [], {}, {}, {}
@@ -447,7 +508,11 @@ def plan(current, changesets, inputs) -> MergePlan:
         if isinstance(item, ParaInsert):
             inserts.setdefault((item.story, item.after_key, item.kind == "row", item.before, item.depth), []).append(item)
     for (story, after, *_), items in inserts.items():
-        if len({i.input for i in items if i.text.strip()}) > 1:  # a blank line clashes with nothing
+        said = [i for i in items if i.text.strip()]  # a blank line clashes with nothing
+        whose = {i: frozenset([i.input, *(t.input for t in twins.get(_identity(i), []))]) for i in said}
+        # A line that everybody here added competes with nothing either.
+        apart = [who for who in whose.values() if who != frozenset().union(*whose.values())]
+        if len(frozenset().union(*apart)) > 1 or any(i.noted for i in said) and len({i.author for i in said}) > 1:
             people = tuple(dict.fromkeys(who for i in items if i.text.strip() for who in [i.author, *(t.author for t in twins.get(_identity(i), []))]))
             found.append(Collision(story, after, 0, 0, sorted(map(together, items), key=lambda m: m.input), False, people))
         else:
@@ -489,6 +554,8 @@ def plan(current, changesets, inputs) -> MergePlan:
         start = getattr(item, "start", getattr(item, "offset", 0))
         return (order.get(item.story, 99), para_index(item.para_key), start, item.input)
 
+    placed, split = _split_moves(placed, changesets, lambda item: [item, *twins.get(_identity(item), [])], paras)
+    found.extend(split)
     placed = [together(item) for item in placed]
     placed.sort(key=place_key)
     found.sort(key=lambda c: (order.get(c.story, 99), para_index(c.para_key), c.start))

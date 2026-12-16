@@ -357,7 +357,16 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                 out.unplaced.append(replace(unplaced_change(item), para_key=None))
             elif isinstance(item, Edit):
                 lost.setdefault(item.para_key, []).append(item)
-            continue  # a paragraph deleted by the copy and also removed since needs nothing
+            elif isinstance(item, ParaDelete) and item.row in {None, item.para_key}:
+                # Removed since, so there is nothing to do, unless it only moved.
+                wanted = [normalize(base_paras[i.para_key].text)[0] for i in changes.edits if isinstance(i, ParaDelete) and (i is item or item.row and i.row == item.row)] \
+                    if item.row else [normalize(base_paras[item.para_key].text)[0]]
+                moved = next((b for rows in added.values() for b in rows if any(wanted) and [normalize(p.text)[0] for p in _paras_of(b)] == wanted), None)
+                if moved is not None:
+                    now = _paras_of(moved)[0]
+                    out.unplaced.append(Unplaced(item.input, item.author, now.story, now.key, " | ".join(p.text for p in _paras_of(moved)), "deleted",
+                                                 "the current version has moved it"))
+            continue
         if isinstance(item, Edit) and item.relink:
             _carry_format(out, item, pairing, current)
             continue

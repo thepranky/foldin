@@ -80,16 +80,16 @@ Words, comments and replies, formatting, indents, spacing, styles, list levels, 
 
 ## How well it works
 
-[The benchmark](https://github.com/thepranky/foldin/blob/main/benchmark/README.md) builds fictional agreements of 5 to 65 pages with planted changes, so the right answer is known. On 100 agreements that were not used while building Foldin (seeds 301 to 305):
+[The benchmark](https://github.com/thepranky/foldin/blob/main/benchmark/README.md) builds fictional agreements of 5 to 65 pages with planted changes, so the right answer is known. On 100 agreements that were not used while building Foldin (seeds 311 to 315):
 
 | | One version sent out | Several versions out |
 |---|---|---|
 | Agreements | 55 | 45 |
-| Changes merged under the right name | 7,423 of 7,438 | 3,472 of 3,553 |
-| Reported instead | 11 | 76 |
-| Scored as the wrong name | 4 | 5 |
+| Changes merged under the right name | 7,523 of 7,536 | 3,463 of 3,547 |
+| Reported instead | 8 | 74 |
+| Scored as the wrong name | 5 | 10 |
 | Lost | 0 | 0 |
-| Clashes shown | 458 of 458 | 630 of 630 |
+| Clashes shown | 460 of 460 | 630 of 630 |
 
 "Wrong name" counts edits next to words that had changed since, or that a colleague also changed, where the tracked change covers more than the planted words.
 
@@ -100,9 +100,9 @@ The same people wrote Foldin and the benchmark, and the agreements are generated
 - **It hasn't been tested in Microsoft Word itself.** The tests check the file's structure and open it in LibreOffice. Please report any file Word complains about.
 - `.docx` only, and no macros.
 - Comments that a copy resolved or deleted stay as they were. The report counts them (`comments_resolved`, `comments_removed`), and no comment is added to the document. The same goes for changes to nothing but spaces, tabs or line breaks (`spacing`).
-- Images, equations, page setup, table columns, style definitions and new text boxes are reported, not carried.
-- A style, list or bookmark that the current version doesn't have is reported, not added.
-- A clause moved with Track Changes goes in as a deletion and an insertion.
+- Images, equations, page setup, table columns, style definitions and new text boxes are reported, not carried. So is joining two clauses into one.
+- A style or list that the current version doesn't have is reported, not added.
+- A clause moved with Track Changes goes in as a deletion and an insertion. If people move it to different places, it is in each of them, with a comment.
 - In a clash, each wording goes in without its own links or footnotes. Those are reported.
 - A comment on a new clause sits at the end of the clause before it.
 - A new clause placed first in the second of two adjacent content controls goes to the end of the first.

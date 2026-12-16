@@ -19,7 +19,7 @@ import posixpath
 import re
 import zipfile
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from lxml import etree
 
@@ -42,10 +42,12 @@ from foldin.changes import (
     collision_versions,
     joined_names,
     normalize,
+    sharers,
     unplaced_change,
     wrappers,
 )
 from foldin.formatting import change_paragraph, change_run, set_run
+from foldin.planning import _moved_to
 from foldin.reading import (
     AUTOMATIC_FIELDS,
     DELETIONS,
@@ -82,13 +84,14 @@ NEW_PART_DATE = (2026, 1, 1, 0, 0, 0)
 PARSER = etree.XMLParser(resolve_entities=False, huge_tree=True)
 
 
-def collision_note(authors, versions, *, current_text=None, added=False, deletion=True):
+def collision_note(authors, versions, *, current_text=None, added=False, deletion=True, people=None):
     """The note on a collision: who collided, what to do, and each person's wording.
 
     ``added`` is for new clauses, which may both stay. ``deletion`` says
-    whether there is a struck-out text to settle as well.
+    whether there is a struck-out text to settle as well. ``people`` names
+    everyone once, where somebody's name would come up more often.
     """
-    people, wordings = joined_names(authors), [v for v in versions if v]
+    people, wordings = joined_names(people or authors), [v for v in versions if v]
     other = "the others" if len(wordings) > 2 else "the other"
     choose = f"accept the wording you want and reject {other}"
     if len(wordings) < 2:
@@ -119,7 +122,7 @@ def collision_note(authors, versions, *, current_text=None, added=False, deletio
 
 
 # Changes that aren't words: the note names the kind of change, since quoting the text alone would look like nothing changed.
-KINDS = ("Formatting", "Paragraph layout", "Numbering", "Image", "Link", "Field", "Equation", "Page setup", "Table layout", "Style", "Other")
+KINDS = ("Formatting", "Paragraph layout", "Numbering", "Image", "Link", "Field", "Equation", "Page setup", "Table layout", "Style", "Paragraph join", "Other")
 
 
 def unplaced_note(unplaced):
@@ -135,7 +138,8 @@ def unplaced_note(unplaced):
     if added:
         return [f'Couldn\'t place this change from {unplaced.author}. They added a {added[1]}: "{unplaced.wording}"']
     if unplaced.reason == "deleted":
-        return [f'Couldn\'t place this change from {unplaced.author}. They deleted: "{unplaced.wording}"']
+        where = f" ({unplaced.detail})" if unplaced.detail else ""
+        return [f'Couldn\'t place this change from {unplaced.author}. They deleted{where}: "{unplaced.wording}"']
     return [f'Couldn\'t place this change from {unplaced.author}. Their wording was: "{unplaced.wording}"']
 
 
@@ -843,13 +847,16 @@ class _Writer:
         whole = lambda t: t + rest if t and rest == ")" and t.count("(") > t.count(")") else t  # noqa: E731
         lines = collision_note(authors, [whole(v) for v in versions], current_text=whole(span_text) if collision.against_current else None,
                                deletion=collision.start != collision.end)
+        split = not any(versions) and not collision.against_current and self._split_move(collision, para.text)
+        if split:
+            lines = split
         if collision.story != "body":
             self.plan.notes[id(collision)] = self._note_beside(lines, collision.story)
             return
         if not whole_clause and not para.in_table and None in versions and any(versions) and any(isinstance(m, ParaDelete) for m in collision.members):
             lines[0] += " If you leave it out, delete the empty line too."
-        for author, earlier in self._movers(collision, para.text):
-            lines[0] += f" {author} moved this clause, so it is also in its new place{', with its earlier wording' if earlier else ''}. Keep only one of the two."
+        for author, how in self._movers(collision) if not split else ():
+            lines[0] += f" {author} moved this clause, so it is also in its new place{how}. Keep only one of the two."
         self.plan.notes[id(collision)] = lines
         comment_id = self._signed_comment(lines)
         start, end, reference = self._markers(comment_id)
@@ -863,12 +870,30 @@ class _Writer:
         else:
             paragraph.place_after_offset(collision.start, [start, end, reference])
 
-    def _movers(self, collision, text):
-        """(the people who took the clause out here and put the same one in elsewhere, whether its words have changed since)."""
-        items = [*self.plan.placed, *(m for c in self.plan.collisions for m in c.members)]
-        added = {(i, normalize(item.text)[0]) for item in items if isinstance(item, ParaInsert) for i in self.plan.made_by(item)}
-        return list(dict.fromkeys((m.author, bool(m.was)) for m in collision.members
-                                  if isinstance(m, ParaDelete) and (m.input, normalize(m.was or text)[0]) in added))
+    def _movers(self, collision):
+        """(the people who took the clause out here and put it in elsewhere, how the words there differ)."""
+        added = [i for i in [*self.plan.placed, *(m for c in self.plan.collisions for m in c.members)] if isinstance(i, ParaInsert)]
+        out = []
+        for member in [m for m in collision.members if isinstance(m, ParaDelete)]:
+            para = self.paras[collision.para_key]
+            to = _moved_to([i for i in added if member.input in self.plan.made_by(i)], replace(para, text=member.was or para.text))
+            if to is not None:
+                same = normalize(to.text)[0] == normalize(member.was or para.text)[0]
+                out.append((member.author, (", with its earlier wording" if member.was else "") if same else ", with other changes"))
+        return list(dict.fromkeys(out))
+
+    def _split_move(self, collision, text):
+        """The note for a clause that people took out of here but don't agree where to put."""
+        movers = [author for author, _ in self._movers(collision)]
+        others = [m.author for m in collision.members if m.author not in movers]
+        if not movers:
+            return None
+        if others:
+            first = (f"{joined_names(movers)} moved this clause and {joined_names(others)} deleted it. "
+                     "To keep it, accept it in its new place. To leave it out, reject it there.")
+        else:
+            first = f"{joined_names(movers)} each moved this clause to a different place, so it is now in more than one. Keep only one."
+        return [first, *(f"{m.author}: {'moved' if m.author in movers else 'deleted'} it" for m in collision.members)]
 
     def _reworded(self, para, element, side):
         """A copy of a paragraph with one person's changes made. Words that stay keep their formatting, and new ones have that person's."""
@@ -963,11 +988,13 @@ class _Writer:
         return self._without_relationships(element, kept)
 
     @staticmethod
-    def _plain(element, kept=()):
+    def _plain(element, kept=(), targets=()):
         """A copied element with its own tracked changes accepted and its comments and bookmarks removed.
 
-        Changes of formatting with an id in ``kept`` stay.
+        Changes of formatting with an id in ``kept`` stay, and so do the bookmarks in ``targets``.
         """
+        for row in [r for r in element.iter(W + "tr") if r is not element and r.find(f"{W}trPr/{W}del") is not None]:
+            row.getparent().remove(row)
         for node in list(element.iter(*DELETIONS)):
             if node.getparent() is not None:
                 node.getparent().remove(node)
@@ -981,15 +1008,30 @@ class _Writer:
                 parent.insert(index, child)
             parent.remove(node)
         drop = {W + "commentRangeStart", W + "commentRangeEnd", W + "bookmarkStart", W + "bookmarkEnd", W + "rPrChange", W + "pPrChange", W + "trPrChange", W + "tcPrChange", *MOVE_RANGES}
-        for node in [n for n in element.iter(*drop) if not (n.tag in {W + "rPrChange", W + "pPrChange"} and n.get(W + "id") in kept)]:
+        for node in [n for n in element.iter(*drop) if n not in targets and not (n.tag in {W + "rPrChange", W + "pPrChange"} and n.get(W + "id") in kept)]:
             node.getparent().remove(node)
         for run in list(element.iter(W + "r")):
             if run.find(W + "commentReference") is not None:
                 run.getparent().remove(run)
 
+    def _targets(self, element):
+        """The bookmarks in a new clause that nothing in this file has yet, renumbered: cross-references may point to them."""
+        names = {n.get(W + "name") for tree in self.trees.values() for n in tree.getroot().iter(W + "bookmarkStart")}
+        out = []
+        for start in element.iter(W + "bookmarkStart"):
+            end = next((n for n in element.iter(W + "bookmarkEnd") if n.get(W + "id") == start.get(W + "id") and n not in out), None)
+            if end is None or start.get(W + "name") in {*names, "_GoBack"}:
+                continue
+            out += [start, end]
+        for start, end in zip(out[::2], out[1::2]):
+            for node in (start, end):
+                node.set(W + "id", str(self.next_revision))
+            self.next_revision += 1
+        return out
+
     def _clean_inserted(self, element, item):
         """A copy's paragraph, row or table, ready to insert: its own revisions accepted, its links and footnotes brought along."""
-        self._plain(element)
+        self._plain(element, targets=self._targets(element))
         self._import_links(element, dict(item.links), self.stories[item.story].part)
         known = {(n.kind, n.id) for n in item.notes}
         for mark in list(element.iter(*NOTES)):
@@ -1012,7 +1054,10 @@ class _Writer:
             properties = etree.Element(W + "trPr")
             before = [c for c in row if c.tag == W + "tblPrEx"]
             (before[0].addnext(properties) if before else row.insert(0, properties))
-        properties.append(self._revision(tag, author, date))
+        recorded = properties.find(W + "trPrChange")  # the schema wants this last, and an insertion before a deletion
+        later = [c for c in properties if c is recorded or tag == "ins" and c.tag == W + "del"]
+        mark = self._revision(tag, author, date)
+        (later[0].addprevious(mark) if later else properties.append(mark))
 
     def mark_deleted_rows(self):
         """Mark a table row as deleted once every paragraph in it is."""
@@ -1043,6 +1088,10 @@ class _Writer:
             while element.tag != W + "tr" or len(list(element.iterancestors(W + "tbl"))) != item.depth:
                 element = element.getparent()
         else:
+            if item.after_key and not item.before and self.paras[key].open_ended:
+                # Its mark is struck out, so a paragraph right after it would run on from it. Go after the one that ends it.
+                while element.getnext() is not None and element.getnext().tag == W + "p" and element.find(f"{W}pPr/{W}rPr/{W}del") is not None:
+                    element = element.getnext()
             # Climb to a block at the right depth: out of the table the paragraph before is in, when the new one follows the table.
             # The same goes for a content control that the new one is outside of.
             while element.getparent().tag not in CONTAINERS or len(list(element.iterancestors(W + "tbl"))) > item.depth or wrappers(element) > item.wrapped:
@@ -1073,7 +1122,9 @@ class _Writer:
                 position = {node: at for at, node in enumerate(inserted[0].getroottree().iter())}
                 inserted.sort(key=position.get)
             said = [i for i in items if i.text.strip()]
-            lines = collision_note([i.author for i in said], [i.text for i in said], added=True)
+            names = {i.author for i in said}
+            people = [a for a in collision.people if a in names or any(sharers(n, [a]) is not None for n in names)]
+            lines = collision_note([i.author for i in said], [i.text for i in said], added=True, people=people)
             self.plan.notes[id(collision)] = lines
             if story != "body":
                 self.plan.notes[id(collision)] = self._note_beside(lines, story)

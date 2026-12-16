@@ -166,6 +166,17 @@ def _steps(base, copy, previous, in_cell):
     return out
 
 
+def newly_struck(base_story, copy_story):
+    """Keys of the copy's paragraphs that are struck out with tracking and weren't already in ``base_story``."""
+    from difflib import SequenceMatcher
+
+    from foldin.changes import normalize
+
+    was, now = ([p for p in story.paras if p.struck_out] for story in (base_story, copy_story))
+    matches = SequenceMatcher(None, *([normalize(p.original)[0] for p in rows] for rows in (was, now)), autojunk=False).get_matching_blocks()
+    return {p.key for p in now} - {now[m.b + k].key for m in matches for k in range(m.size)}
+
+
 def line_up(base_story, copy_story, skip=()):
     """Steps that turn ``base_story`` into ``copy_story``, leaving out the copy's paragraphs in ``skip``."""
     return _steps(blocks(base_story), blocks(copy_story, skip), None, False)

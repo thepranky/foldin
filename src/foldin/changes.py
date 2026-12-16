@@ -138,6 +138,10 @@ class ParaInsert:
     texts: tuple = ()
     notes: tuple = ()
     links: tuple = ()
+    # One person may add the same line twice: which of the lines that read alike this is.
+    nth: int = 0
+    # The copy is a combined draft, and its note says two people each added something here.
+    noted: bool = False
 
 
 @dataclass(frozen=True)
@@ -480,9 +484,12 @@ def align(base_paras, copy_paras):
     nb = [normalize(p.text)[0] for p in base_paras]
     nc = [normalize(p.text)[0] for p in copy_paras]
     previous = None
+    # A clause that is already struck out has no words left, but it is no blank line.
+    out = lambda p, text: f"\1{normalize(p.original)[0]}" if getattr(p, "struck_out", False) else text  # noqa: E731
+    olds = [out(p, text) for p, text in zip(base_paras, nb)]
     # A moved clause still reads like the old one, but its old place is the one that was struck out.
-    places = [f"\0{position}" if getattr(p, "moved_here", False) else text for position, (p, text) in enumerate(zip(copy_paras, nc))]
-    for tag, i1, i2, j1, j2 in SequenceMatcher(None, nb, places, autojunk=False).get_opcodes():
+    places = [f"\0{position}" if getattr(p, "moved_here", False) else out(p, text) for position, (p, text) in enumerate(zip(copy_paras, nc))]
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, olds, places, autojunk=False).get_opcodes():
         if tag == "equal":
             for offset in range(i2 - i1):
                 yield "pair", base_paras[i1 + offset], copy_paras[j1 + offset]
@@ -787,10 +794,11 @@ def _numbers(package):
 def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) -> ChangeSet:
     from foldin.formatting import NOT_CARRIED, describe, layout_between, paragraph_state
     from foldin.leftovers import document_changes, paragraph_changes, table_layout_changed
-    from foldin.structure import line_up
+    from foldin.structure import line_up, newly_struck
 
-    edits, others, unsupported, pairings, insert_anchor = [], [], [], {}, {}
-    clashes = {c.para_key for c in copy.comments if c.author == signed}
+    edits, others, unsupported, pairings, insert_anchor, struck_at = [], [], [], {}, {}, {}
+    both_new = {c.para_key for c in copy.comments if ours(c, signed) and NEW_HERE in c.text}
+    clashes = {c.para_key for c in copy.comments if ours(c, signed)}
     (base_package, before), (copy_package, after_details) = _details_of(base), _details_of(copy)
     base_lists, paired, waiting = Counter(), [], []
     automatic = spacing = 0
@@ -865,7 +873,8 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
         notes = tuple(n for p in paras for ref in p.notes if (n := _note(copy, copy_package, ref.kind, ref.id)) is not None)
         edits.append(ParaInsert(input, story, after, words if kind != "para" else paras[0].text, tracked or author, None,
                                 etree.tostring(source, with_tail=False), "tracked" if tracked else "untracked", kind, step.before,
-                                len(list(element.iterancestors(W + "tbl"))), wrappers(element), tuple(p.text for p in paras), notes, links))
+                                len(list(element.iterancestors(W + "tbl"))), wrappers(element), tuple(p.text for p in paras), notes, links,
+                                noted=any(p.key in both_new for p in paras)))
         return 0
 
     def left_behind():
@@ -914,24 +923,30 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
                     report(copy_name, None, f"New {kind}", text)
             continue
         base_story = base.stories[name]
-        removed, gone = {}, set()
-        for para in copy_story.paras:
-            if para.mark_deleted_by is not None and not para.text:
-                removed[normalize(para.original)[0]] = para.mark_deleted_by
-                gone.add(para.key)
+        gone = newly_struck(base_story, copy_story)
+        removed = {normalize(p.original)[0]: p.mark_deleted_by for p in copy_story.paras if p.key in gone}
         for para in copy_story.paras:
             para.moved_here = _all_new(para) and normalize(para.text)[0] in removed
         steps, columns, struck = list(_rejoined(line_up(base_story, copy_story, gone), removed)), set(), {}
+        deleted = {s.base.key for s in steps if s.action == "delete"}
         left = [(normalize(p.original)[0], p.index) for p in copy_story.paras if p.key in gone]
         for para in [s.base for s in steps if s.action == "delete"]:  # in order, since headings and blank lines repeat
             at = next((k for k, (text, _) in enumerate(left) if text == normalize(para.text)[0]), None)
             if at is not None:
                 struck[para.key] = left.pop(at)[1]
+                struck_at[copy_story.paras[struck[para.key]].key] = para.key
+        for text, at in left:  # struck out and written again beside it: the new one is paired with the old clause
+            para = next((p for p in base_story.paras if text and normalize(p.text)[0] == text and p.key not in struck_at.values()), None)
+            if para is not None:
+                struck_at[copy_story.paras[at].key] = para.key
 
         def placed(step):
             """The copy shows which side of a struck-out clause a new one is on."""
-            while step.base is not None and not step.before and not step.in_cell and struck.get(step.base.key, -1) > step.copy.index > 0 \
-                    and step.base.index and not base_story.paras[step.base.index - 1].in_table:
+            depth = wrappers(step.copy.element(copy_story))
+            while step.base is not None and not step.before and not step.in_cell and step.base.index and not base_story.paras[step.base.index - 1].in_table \
+                    and (struck.get(step.base.key, -1) > step.copy.index > 0
+                         # Nor does it go after a whole content control because it replaces the first clause inside.
+                         or step.base.key in deleted and step.base.key not in struck and wrappers(step.base.element(base_story)) > depth):
                 step = replace(step, base=base_story.paras[step.base.index - 1])
             return step
 
@@ -952,6 +967,8 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
                 old, new = before[b.key], after_details[c.key]
                 for change in paragraph_changes(old, new):
                     report(name, b.key, change, " ".join(new.boxes or old.boxes) if change == "Text box change" else c.text)
+                if c.joined_by is not None and b.joined_by is None:
+                    unsupported.append(Unsupported(input, name, b.key, f"Paragraph join change by {c.joined_by or author}", c.text, "joined to the next paragraph"))
                 paired.append((name, b, c))
                 if old.list_id and new.list_id and old.numbering == new.numbering:
                     base_lists[old.list_id, new.list_id] += 1
@@ -974,7 +991,8 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
                 waiting.append((len(edits), name, copy_story, step, "row", c.element, c.paras, c.inserted_by))
             elif step.action == "table_insert":
                 people = {row.inserted_by for row in c.rows}
-                waiting.append((len(edits), name, copy_story, step, "table", c.element, c.paras, people.pop() if len(people) == 1 else None))
+                kept = [p for row in c.rows if row.deleted_by is None for p in row.paras]
+                waiting.append((len(edits), name, copy_story, step, "table", c.element, kept, people.pop() if len(people) == 1 else None))
             elif step.action == "column":
                 cell = b or c
                 columns.add(next((cell.paras[0].element(base_story if b else copy_story)).iterancestors(W + "tbl")) if cell.paras else None)
@@ -1034,7 +1052,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
     both = [(a, b) for a, b in stories if a is not None and b is not None]
     for name, key, change, wording in document_changes(base, copy, base_package, copy_package, both):
         report(name, key, change, wording)
-    comments, removed_comments, resolved = _new_comments(input, base, copy, pairings, insert_anchor, signed)
+    comments, removed_comments, resolved = _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed)
     return ChangeSet(input=input, edits=edits, comments=comments, unsupported=unsupported, others=others,
                      ignored={"automatic_updates": automatic, "comments_removed": removed_comments, "comments_resolved": resolved, "spacing": spacing})
 
@@ -1091,6 +1109,16 @@ def _note_changes(input, base, copy, package, pairings, holders, removed, new, e
     edits[:] = [replace(e, notes=tuple((at, inside[found]) for at, found in e.notes if found in inside)) if isinstance(e, Edit) and e.notes else e for e in edits]
 
 
+# How our notes on clashes begin. Somebody may sign them with their own name, and their own comments must stay.
+OUR_NOTE = re.compile(r"(?:In (?:a|the) [\w ]+: )?(?:This text has changed since .+ saw it|.+ changed this text differently\.|.+ each added (?:something new|different words) here\."
+                      r"|.+ moved this clause (?:to a different place|and .+ deleted it))")
+NEW_HERE = "each added something new here."
+
+
+def ours(comment, signed):
+    return comment.author == signed and OUR_NOTE.match(comment.text) is not None
+
+
 def _marks_a_clash(comment, para):
     """A note of ours around tracked changes marks a clash; the next merge finds the clash again and writes a fresh note."""
     if para is None:
@@ -1125,7 +1153,7 @@ def _existing_comments(base, copy, pairings):
     return found, resolved
 
 
-def _new_comments(input, base, copy, pairings, insert_anchor, signed):
+def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed):
     """(new comments and replies, how many were removed, how many were resolved).
 
     Our own notes on clashes are left out: each merge writes its own.
@@ -1138,7 +1166,7 @@ def _new_comments(input, base, copy, pairings, insert_anchor, signed):
     for comment in copy.comments:
         if comment.id in existing:
             continue
-        if comment.author == signed and _marks_a_clash(comment, copy_paras.get(comment.para_key)):
+        if ours(comment, signed) and _marks_a_clash(comment, copy_paras.get(comment.para_key)):
             continue
         parent = by_id.get(comment.parent_id)
         parent_key = (parent.author, normalize(parent.text)[0]) if parent else None
@@ -1150,8 +1178,17 @@ def _new_comments(input, base, copy, pairings, insert_anchor, signed):
             end = max(start, pairing.base_position(comment.end, end=True))
             out.append(NewComment(input, pairing.base.story, pairing.base.key, start, end, comment, parent_key))
             continue
+        if comment.para_key in struck_at:  # on a clause this person took out: people say why
+            para = base_paras[struck_at[comment.para_key]]
+            out.append(NewComment(input, para.story, para.key, 0, len(para.text), comment, parent_key))
+            continue
         # A comment on a new paragraph, or with no anchor, sits at the end of the paragraph before it.
-        after = insert_anchor.get(comment.para_key)
+        key = comment.para_key
+        while key is not None and key not in insert_anchor and para_index(key) > 0:
+            key = f"{key.rsplit(':', 1)[0]}:{para_index(key) - 1}"
+            if key in pairings or key in struck_at:
+                insert_anchor = {**insert_anchor, key: pairings[key].base.key if key in pairings else struck_at[key]}
+        after = insert_anchor.get(key)
         para = base_paras.get(after) if after else next(iter(base_paras.values()), None)
         if para is None:
             continue

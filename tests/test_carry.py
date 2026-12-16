@@ -69,7 +69,17 @@ def settle(root, accept):
         if table.find(W + "tr") is None:
             table.getparent().remove(table)
     for paragraph in list(root.iter(W + "p")):
-        if paragraph.find(f"{W}pPr/{W}rPr/{gone}") is not None and paragraph.getnext() is not None:
+        if paragraph.find(f"{W}pPr/{W}rPr/{gone}") is None:
+            continue
+        # What is left of it runs on into the next paragraph.
+        left = [c for c in paragraph if c.tag != W + "pPr" and not (c.tag == gone)]
+        after = paragraph.getnext()
+        if after is not None and after.tag == W + "p":
+            at = 1 if after.find(W + "pPr") is not None else 0
+            for child in reversed(left):
+                after.insert(at, child)
+            paragraph.getparent().remove(paragraph)
+        elif all(any(a.tag == gone for a in n.iterancestors()) for c in left for n in c.iter(W + "t", W + "footnoteReference", W + "drawing")) and (after is not None or len(paragraph.getparent().findall(W + "p")) > 1):
             paragraph.getparent().remove(paragraph)
     for tag in ("rPrChange", "pPrChange"):
         for change in list(root.iter(W + tag)):

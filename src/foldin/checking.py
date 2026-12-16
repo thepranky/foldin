@@ -226,7 +226,7 @@ def _round_trip(output, plan, current, copies, failed_items):
     those are already shown to the person.
     """
     from foldin.changes import normalize, pair_stories
-    from foldin.structure import line_up
+    from foldin.structure import line_up, newly_struck
 
     out = []
     for index, copy in sorted((copies or {}).items()):
@@ -236,8 +236,7 @@ def _round_trip(output, plan, current, copies, failed_items):
             if name is None or copy_name is None:
                 continue
             story, copy_story = current.stories[name], copy.stories[copy_name]
-            gone = {p.key for p in copy_story.paras if p.mark_deleted_by is not None and not p.text}
-            for step in line_up(story, copy_story, gone):
+            for step in line_up(story, copy_story, newly_struck(story, copy_story)):
                 now, theirs = step.base, step.copy
                 if step.action != "pair" or now.key in flagged or normalize(now.text)[0] == normalize(theirs.text)[0]:
                     continue
@@ -268,7 +267,8 @@ def failures(output_raw, plan, current_raw, copies=None, signed=SIGNED):
         if not isinstance(item, (Edit, ParaInsert, ParaDelete)) or isinstance(item, Edit) and item.relink:
             out.append((item, unplaced_change(item, reason=CHECK_FAILED)))
             return
-        out.append((item, Unplaced(item.input, item.author, item.story, getattr(item, "para_key", None), wording, CHECK_FAILED)))
+        reason = "deleted" if isinstance(item, ParaDelete) else CHECK_FAILED  # what it was matters more to the reader than why it isn't here
+        out.append((item, Unplaced(item.input, item.author, item.story, getattr(item, "para_key", None), wording, reason)))
 
     new_paragraphs = {story: list(rows) for story, rows in output.new_paragraphs.items()}
 
@@ -329,7 +329,7 @@ def failures(output_raw, plan, current_raw, copies=None, signed=SIGNED):
         apart = collision.para_key in output.paragraphs_gone
         # A note about a header, footer or footnote sits in the body, so look for its words.
         ok = collision.para_key in output.noted_paragraphs if collision.story == "body" and not apart else any(
-            all(f'{author}: "{version}"' in note if version else f"{author}: deleted it" in note for author, version in rows) for note in output.notes)
+            all(f'{author}: "{version}"' in note if version else f"{author}: deleted it" in note or f"{author}: moved it" in note for author, version in rows) for note in output.notes)
         if collision.start != collision.end:
             ok = ok and output.deleted_by(collision.para_key, collision_deleter(rows), collision.start, collision.end)
         at = collision.end if collision.start != collision.end else collision.start

@@ -97,6 +97,10 @@ class Para:
     notes: list = field(default_factory=list)
     # The copy shows, with tracking, that the paragraph was moved here from elsewhere.
     moved_here: bool = False
+    # Whose tracked deletion of the paragraph mark joins this paragraph to the next one, when both have words.
+    joined_by: str | None = None
+    # The paragraph mark is struck out in the file, whoever ``mark_deleted_by`` says the clause was taken out by.
+    open_ended: bool = False
 
     @property
     def struck_out(self):
@@ -451,6 +455,7 @@ def _read_docx(raw):
             if count > MAX_PARAGRAPHS:
                 raise MergeError("too_long", f"This document has more than {MAX_PARAGRAPHS:,} paragraphs.", 400)
             paras = [_read_paragraph(p, name, i, anchors, automatic, path_of(p, places)) for i, p in enumerate(elements)]
+            _settle_joins(paras, elements)
             stories[name] = Story(name=name, part=part, paras=paras, root=root, elements=elements)
         comments = _comments(archive)
     lengths = {p.key: len(p.text) for story in stories.values() for p in story.paras}
@@ -469,6 +474,29 @@ def _read_docx(raw):
         elif local == "commentReference" and row.para_key is None:
             row.para_key, row.start, row.end = key, offset, offset
     return DocView(stories=stories, comments=sorted(comments.values(), key=lambda c: c.id), raw=raw)
+
+
+def _settle_joins(paras, elements):
+    """Somebody who selects from the end of one clause to the end of the next and deletes has taken out the next one.
+
+    Word strikes out the first clause's mark and leaves the last one's. Read it
+    as it looks: the first clause stays whole, and the last is struck out. A
+    struck mark between two clauses that both have words joins them.
+    """
+    for at, para in enumerate(paras):
+        para.open_ended = para.mark_deleted_by is not None and bool(para.text)
+    for at, para in enumerate(paras):
+        if not para.open_ended:
+            continue
+        who, para.mark_deleted_by = para.mark_deleted_by, None
+        last = at + 1
+        while last < len(paras) and paras[last].struck_out:
+            last += 1
+        together = last < len(paras) and elements[last].getparent() is elements[at].getparent()
+        if together and not paras[last].text and not paras[last].objects and paras[last].mark_deleted_by is None:
+            paras[last].mark_deleted_by = who
+        else:
+            para.joined_by = who
 
 
 def original_text(view: DocView) -> str:
