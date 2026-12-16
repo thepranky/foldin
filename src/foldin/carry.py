@@ -34,6 +34,7 @@ from foldin.changes import (
     char_opcodes,
     lost_in_clash,
     near,
+    nearest,
     normalize,
     pair_stories,
     para_index,
@@ -318,6 +319,61 @@ def _carry_others(out, changes, pairings, names, base, current):
             out.others.append(replace(item, story=pairing.base.story, para_key=pairing.base.key, note_story=names[item.note_story]))
 
 
+def _carry_moved(out, gone, changes, base_paras, added, names, before):
+    """Clauses and rows this person took out that the current version has somewhere else.
+
+    If they moved it too, the current version's place and wording stand, and
+    what this person wanted is reported unless it comes to the same.
+    """
+    row_of = {}
+    for item in changes.edits:
+        if isinstance(item, ParaDelete) and item.row:
+            row_of.setdefault(item.row, []).append(base_paras[item.para_key].text)
+    blocks = [(" | ".join(p.text for p in _paras_of(b)), b, gap) for gap, rows in added.items() for b in rows]
+    for item in gone:
+        text = " | ".join(row_of[item.row]) if item.row else base_paras[item.para_key].text
+        kinds = [row for row in blocks if (len(_paras_of(row[1])) > 1 or _paras_of(row[1])[0].in_table) == bool(item.row)]
+        moved = nearest(text, kinds)
+        if moved is None:
+            continue
+        blocks.remove(moved)
+        wording, block, gap = moved
+        now = _paras_of(block)[0]
+        mine = nearest(text, [(i.text, i) for i in out.edits if isinstance(i, ParaInsert) and (i.kind == "row") == bool(item.row) and i.kind != "table"])
+        if mine is None:
+            out.unplaced.append(Unplaced(item.input, item.author, now.story, now.key, wording, "deleted", "the current version has moved it"))
+            continue
+        out.edits[:] = [i for i in out.edits if i is not mine[1]]
+        place = (mine[1].story, mine[1].after_key)
+        if place == gap and normalize(mine[0])[0] in {normalize(text)[0], normalize(wording)[0]}:
+            out.duplicates += 1
+        else:
+            out.unplaced.append(Unplaced(item.input, item.author, now.story, now.key, mine[0], f"Move change by {item.author}", "the current version has moved it too"))
+
+
+def _drop_returns(out, paras, current):
+    """Leave a clause alone that would be struck out and put back on the same spot: the current version has it there already."""
+    def gap(key):
+        return [i for i in out.edits if isinstance(i, ParaInsert) and not i.before and i.after_key == key and i.kind == "para"]
+
+    places = {i.after_key for i in out.edits if isinstance(i, ParaInsert)}
+    for item in [i for i in out.edits if isinstance(i, ParaDelete) and not i.row]:
+        para = paras[item.para_key]
+        above = f"{item.para_key.rpartition(':')[0]}:{para.index - 1}" if para.index else None
+        for key, other in ((above, item.para_key), (item.para_key, above)):
+            rows = gap(key) if key in places and para.text.strip() else []
+            at = next((k for k, i in enumerate(rows) if i.story == item.story and normalize(i.text)[0] == normalize(para.text)[0]), None)
+            if at is None:
+                continue
+            # New clauses on the far side of it now go on the other side of the one that stays.
+            moving = rows[at + 1:] if key == above else rows[:at]
+            out.edits[:] = [replace(i, after_key=other) if any(i is m for m in moving) else i for i in out.edits if i is not rows[at] and i is not item]
+            places.add(other)
+            out.duplicates += 1
+            out.unplaced.extend(_unlike(rows[at], para, current))
+            break
+
+
 def carry(changes: ChangeSet, base, current) -> ChangeSet:
     if base is current:
         return changes
@@ -327,7 +383,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
     out = ChangeSet(changes.input, [], [], [], list(changes.collisions), list(changes.unplaced),
                     changes.ignored)
     _carry_others(out, changes, pairings, names, base, current)
-    lost, by_para, reached = {}, {}, {}
+    lost, by_para, reached, gone = {}, {}, {}, []
     for item in changes.edits:
         if isinstance(item, ParaInsert) and item.story not in names:
             out.unplaced.append(Unplaced(changes.input, item.author, item.story, None, item.text, "paragraph removed since"))
@@ -358,14 +414,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             elif isinstance(item, Edit):
                 lost.setdefault(item.para_key, []).append(item)
             elif isinstance(item, ParaDelete) and item.row in {None, item.para_key}:
-                # Removed since, so there is nothing to do, unless it only moved.
-                wanted = [normalize(base_paras[i.para_key].text)[0] for i in changes.edits if isinstance(i, ParaDelete) and (i is item or item.row and i.row == item.row)] \
-                    if item.row else [normalize(base_paras[item.para_key].text)[0]]
-                moved = next((b for rows in added.values() for b in rows if any(wanted) and [normalize(p.text)[0] for p in _paras_of(b)] == wanted), None)
-                if moved is not None:
-                    now = _paras_of(moved)[0]
-                    out.unplaced.append(Unplaced(item.input, item.author, now.story, now.key, " | ".join(p.text for p in _paras_of(moved)), "deleted",
-                                                 "the current version has moved it"))
+                gone.append(item)  # removed since, so there is nothing to do, unless it only moved
             continue
         if isinstance(item, Edit) and item.relink:
             _carry_format(out, item, pairing, current)
@@ -382,6 +431,8 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         hit = [r for r in regions if _collides(pairing.copy.text, item.start, item.end, r[0], r[1])]
         # One person at a time: a combined draft holds several people's changes, and each keeps their own version.
         by_para.setdefault((item.para_key, item.author), (pairing, []))[1].append((item, hit))
+    _carry_moved(out, gone, changes, base_paras, added, names, before)
+    _drop_returns(out, current_paras, current)
     for pairing, rows in by_para.values():
         _carry_paragraph(out, pairing, rows, current)
     for key, edits in lost.items():

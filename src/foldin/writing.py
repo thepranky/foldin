@@ -122,7 +122,7 @@ def collision_note(authors, versions, *, current_text=None, added=False, deletio
 
 
 # Changes that aren't words: the note names the kind of change, since quoting the text alone would look like nothing changed.
-KINDS = ("Formatting", "Paragraph layout", "Numbering", "Image", "Link", "Field", "Equation", "Page setup", "Table layout", "Style", "Paragraph join", "Other")
+KINDS = ("Formatting", "Paragraph layout", "Numbering", "Image", "Link", "Field", "Equation", "Page setup", "Table layout", "Style", "Paragraph join", "Move", "Other")
 
 
 def unplaced_note(unplaced):
@@ -341,6 +341,7 @@ class _Writer:
         self.when = when
         self.signed = signed
         self.created = []
+        self.new_clauses = None  # (item, who made it), once somebody asks
         self.replacements = {}  # a clause struck out whole -> the last wording written after it
         # Which inputs each new revision belongs to; the merge check accepts one input's revisions at a time.
         self.owners, self.owning = {}, set()
@@ -783,6 +784,8 @@ class _Writer:
                 later[0].addprevious(marks)
             else:
                 properties.append(marks)
+        if tag == "del" and marks.find(W + "del") is not None:
+            return  # struck out already, by whoever joined it to the next paragraph
         # The schema wants these before every setting, an insertion before a deletion.
         at = sum(1 for c in marks if c.tag == W + "ins") if tag == "del" else 0
         marks.insert(at, self._revision(tag, author))
@@ -872,11 +875,12 @@ class _Writer:
 
     def _movers(self, collision):
         """(the people who took the clause out here and put it in elsewhere, how the words there differ)."""
-        added = [i for i in [*self.plan.placed, *(m for c in self.plan.collisions for m in c.members)] if isinstance(i, ParaInsert)]
+        if self.new_clauses is None:
+            self.new_clauses = [(i, self.plan.made_by(i)) for i in [*self.plan.placed, *(m for c in self.plan.collisions for m in c.members)] if isinstance(i, ParaInsert)]
         out = []
         for member in [m for m in collision.members if isinstance(m, ParaDelete)]:
             para = self.paras[collision.para_key]
-            to = _moved_to([i for i in added if member.input in self.plan.made_by(i)], replace(para, text=member.was or para.text))
+            to = _moved_to([i for i, people in self.new_clauses if member.input in people], replace(para, text=member.was or para.text))
             if to is not None:
                 same = normalize(to.text)[0] == normalize(member.was or para.text)[0]
                 out.append((member.author, (", with its earlier wording" if member.was else "") if same else ", with other changes"))

@@ -8,12 +8,14 @@ offsets are mapped back to the raw text.
 
 from __future__ import annotations
 
+import heapq
 import re
 from bisect import bisect_left
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
+from functools import lru_cache
 
 from lxml import etree
 
@@ -363,6 +365,30 @@ def tokens(text):
 
 def similarity(a, b):
     return SequenceMatcher(None, tokens(a), tokens(b), autojunk=False).ratio()
+
+
+# A clause taken out in one place and put in elsewhere is a move when the two are at least this much alike.
+MOVED_SIMILARITY = 0.75
+LIKELY = 5  # how many of the clauses that share the most words are compared in full
+
+
+@lru_cache(maxsize=20_000)
+def _reads(text):
+    """(the text as it is compared, the different words in it)."""
+    return normalize(text)[0], frozenset(WORD.findall(text.lower()))
+
+
+def nearest(text, rows):
+    """Of ``rows`` (text, anything), the one that says the same as ``text``, or else nearly the same. None for a short line: those repeat."""
+    plain, found = _reads(text)
+    if len(text.split()) < SENTENCE_WORDS:
+        return None
+    same = next((row for row in rows if _reads(row[0])[0] == plain), None)
+    if same is not None or not rows:
+        return same
+    likely = heapq.nlargest(LIKELY, rows, key=lambda row: len(found & _reads(row[0])[1]) / (len(found | _reads(row[0])[1]) or 1))
+    score, at = max((similarity(text, row[0]), -at) for at, row in enumerate(likely))
+    return likely[-at] if score >= MOVED_SIMILARITY else None
 
 
 # Two people's changes this many unchanged words apart, or fewer, are changes to one phrase.
@@ -935,10 +961,16 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
             if at is not None:
                 struck[para.key] = left.pop(at)[1]
                 struck_at[copy_story.paras[struck[para.key]].key] = para.key
-        for text, at in left:  # struck out and written again beside it: the new one is paired with the old clause
-            para = next((p for p in base_story.paras if text and normalize(p.text)[0] == text and p.key not in struck_at.values()), None)
+        # Struck out and written again beside it, or a row: the old one is the next that says the same.
+        known_at = {s.copy.index: s.base.index for s in steps if s.action == "pair"}
+        known_at.update({para_index(key): para_index(old) for key, old in struck_at.items() if key.startswith(f"{copy_name}:") and old.startswith(f"{name}:")})
+        for text, at in left if any(text for text, _ in left) else ():
+            same = [p for p in base_story.paras if text and normalize(p.text)[0] == text and p.key not in struck_at.values()]
+            after = max((old for new, old in known_at.items() if new < at), default=-1)
+            para = next((p for p in same if p.index > after), same[-1] if same else None)
             if para is not None:
                 struck_at[copy_story.paras[at].key] = para.key
+                known_at[at] = para.index
 
         def placed(step):
             """The copy shows which side of a struck-out clause a new one is on."""
@@ -992,6 +1024,8 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
             elif step.action == "table_insert":
                 people = {row.inserted_by for row in c.rows}
                 kept = [p for row in c.rows if row.deleted_by is None for p in row.paras]
+                if c.rows and all(row.deleted_by is not None for row in c.rows):
+                    continue  # put in and struck out again
                 waiting.append((len(edits), name, copy_story, step, "table", c.element, kept, people.pop() if len(people) == 1 else None))
             elif step.action == "column":
                 cell = b or c
@@ -1109,9 +1143,9 @@ def _note_changes(input, base, copy, package, pairings, holders, removed, new, e
     edits[:] = [replace(e, notes=tuple((at, inside[found]) for at, found in e.notes if found in inside)) if isinstance(e, Edit) and e.notes else e for e in edits]
 
 
-# How our notes on clashes begin. Somebody may sign them with their own name, and their own comments must stay.
-OUR_NOTE = re.compile(r"(?:In (?:a|the) [\w ]+: )?(?:This text has changed since .+ saw it|.+ changed this text differently\.|.+ each added (?:something new|different words) here\."
-                      r"|.+ moved this clause (?:to a different place|and .+ deleted it))")
+# How our notes on clashes begin, when the next merge finds the clash again. A clause moved to two places
+# is not found again, so that note stays. Somebody may sign them with their own name, and their own comments must stay.
+OUR_NOTE = re.compile(r"(?:In (?:a|the) [\w ]+: )?(?:This text has changed since .+ saw it|.+ changed this text differently\.|.+ each added (?:something new|different words) here\.)")
 NEW_HERE = "each added something new here."
 
 

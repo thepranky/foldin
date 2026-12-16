@@ -2,6 +2,7 @@
 
 import random
 import re
+import time
 from itertools import count
 from unittest import TestCase
 
@@ -199,6 +200,91 @@ class Moves(TestCase):
         moved = para(new(L + " Time is of the essence."), mark="ins")
         result = merge(page(*self.BASE), ("Anne", page(A, struck(L), Y, moved, Z, MORE)), ("Ben", page(A, L.replace("30", "45"), Y, Z, MORE)))
         self.assertIn("Anne moved this clause, so it is also in its new place, with other changes.", said(result))
+
+
+class Again(TestCase):
+    """Found when the fixes themselves were reviewed."""
+    BASE = (A, L, Y, Z, MORE)
+
+    def test_a_new_table_whose_rows_are_all_struck_out_is_left_out(self):
+        cell = lambda text: f"<w:tc><w:tcPr/>{struck(text, 'Ben')}</w:tc>"  # noqa: E731
+        dead = f'<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:trPr><w:ins {by("Anne")}/><w:del {by("Ben")}/></w:trPr>{cell("Fee")}</w:tr></w:tbl>'
+        for blank in (para(""), para("", mark="ins")):
+            result = merge(page(A, Z), ("Anne", page(A, dead, blank, Z)), ("Cat", page(A, Z.replace("post", "email"))))
+            self.assertEqual((accepted(result), result.report["unplaced"]), ([A, "", Z.replace("post", "email")], []))
+            self.assertEqual(list(part(result.docx).iter(W + "tbl")), [])
+
+    def test_a_move_the_current_version_already_has(self):
+        anne = page(A, struck(L), Y, Z, added(L), MORE)
+        result = merge(page(*self.BASE), ("Anne", anne), current=page(A, Y, Z, L, MORE))
+        self.assertEqual((result.report["inputs"][0]["status"], notes(result.docx)), ("clean", []))
+        # The clause was edited after it was moved. The old copy must not bring the old wording back.
+        now = [A, Y, Z, L.replace("30", "45"), MORE]
+        result = merge(page(*self.BASE), ("Anne", anne), current=page(*now))
+        self.assertEqual((accepted(result), result.report["unplaced"]), (now, []))
+
+    def test_neighbours_the_current_version_already_swapped(self):
+        for now, theirs in (([A, Y, L, Z], [A, Y, L, Z]), ([A, Y, L, Z], [A, Y, N, L, Z]), ([A, Y, L, Z], [A, N, Y, L, Z])):
+            result = merge(page(A, L, Y, Z), ("Ben", page(*theirs)), current=page(*now))
+            self.assertEqual(accepted(result), theirs)
+            self.assertEqual(result.report["inputs"][0]["placed"], len(theirs) - len(now))
+
+    def test_a_move_to_another_place_than_the_current_version_has_is_reported(self):
+        now = [A, Y, Z, L, MORE]
+        result = merge(page(*self.BASE), ("Ben", page(A, struck(L, "Ben"), Y, added(L, "Ben"), Z, MORE)), current=page(*now))
+        self.assertEqual((accepted(result), [(u["reason"], u["paragraph"]) for u in result.report["unplaced"]]), (now, [("Move change by Ben", L)]))
+        self.assertIn("the current version has moved it too", notes(result.docx)[0])
+
+    def test_a_short_label_is_no_moved_clause(self):
+        result = merge(page(A, "Name:", L, Y), ("Ben", page(A, L, Y)), current=page(A, L, Y, "Signed for the Customer", "Name:"))
+        self.assertEqual(result.report["unplaced"], [])
+        result = merge(page(A, "[Reserved]", L, Y, Z), ("Anne", page(A, L, Y, "Data protection", "[Reserved]", Z)), ("Ben", page(A, L, Y, Z)))
+        self.assertEqual(result.report["collisions"], [])
+
+    def test_two_people_move_a_clause_to_one_place_with_different_words(self):
+        copy = lambda days, who: page(A, struck(L, who), Y, added(L.replace("30", days), who), Z, MORE)  # noqa: E731
+        result = merge(page(*self.BASE), ("Anne", copy("60", "Anne")), ("Ben", copy("45", "Ben")))
+        self.assertNotIn("different place", said(result))
+        self.assertEqual(len(result.report["collisions"]), 1)
+
+    def test_the_note_on_a_split_move_survives_another_merge(self):
+        base = page(*self.BASE)
+        first = merge(base, ("Anne", page(A, struck(L), Y, added(L), Z, MORE)), ("Ben", page(A, struck(L, "Ben"), Y, Z, added(L, "Ben"), MORE)))
+        self.assertEqual(notes(merge(base, ("Combined", first.docx)).docx), notes(first.docx))
+
+    def test_striking_a_line_like_one_that_is_already_struck(self):
+        for line in ("[Reserved]", L, ""):
+            base = page(A, line, N, struck(line, "Ben"), Z)
+            result = merge(base, ("Dee", page(A, struck(line, "Dee"), N, struck(line, "Ben"), Z)))
+            self.assertEqual((accepted(result), result.report["inputs"][0]["placed"]), ([A, N, Z], 1))
+            names = [n.get(W + "author") for n in part(result.docx).iter(W + "del") if n.getparent().tag == W + "rPr"]
+            self.assertEqual(names, ["Dee", "Ben"])
+
+    def test_a_paragraph_mark_is_struck_out_once(self):
+        result = merge(page(A, L, Y, Z), ("Dee", page(L, Y, Z)), current=page(para(A, mark="del", who="Ben"), L, Y, Z))
+        self.assertEqual([len(p.findall(f"{W}pPr/{W}rPr/{W}del")) for p in part(result.docx).iter(W + "p")], [1, 0, 0, 0])
+
+    def test_a_comment_on_a_struck_row_stays_in_that_row(self):
+        row = lambda *cells, mark="": f"<w:tr>{mark}" + "".join(f"<w:tc><w:tcPr/>{c if c.startswith('<') else para(c)}</w:tc>" for c in cells) + "</w:tr>"  # noqa: E731
+        grid = lambda *rows: "<w:tbl><w:tblPr/><w:tblGrid/>" + "".join(rows) + "</w:tbl>"  # noqa: E731
+        out = row(struck("Support"), struck("30 days").replace("<w:del ", "@<w:del ", 2).replace("@", "", 1).replace(
+            "@", '<w:commentRangeStart w:id="1"/>').replace("</w:p>", '<w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p>'),
+            mark=f'<w:trPr><w:del {by("Anne")}/></w:trPr>')
+        raw = docx(P(C(1, "@")), comments=[Comment(1, "Anne", "Too long for support.")])
+        copy = change(raw, "word/document.xml", lambda xml: re.sub(
+            r"<w:p>.*</w:p>", lambda _: para(A) + grid(row("Goods", "30 days"), out, row("Spares", "30 days")) + para(Z), xml, count=1, flags=re.S))
+        base = page(A, grid(row("Goods", "30 days"), row("Support", "30 days"), row("Spares", "30 days")), Z)
+        (comment,) = read_docx(merge(base, ("Anne", copy)).docx).comments
+        self.assertEqual(comment.para_key, "body:4")
+
+    def test_replacing_a_long_schedule_is_quick(self):
+        words_ = "supplier customer goods delivery warranty price audit notice term payment liability insurance records data transfer consent".split()
+        r = random.Random(5)
+        clause = lambda n: f"Clause {n}: " + " ".join(r.choice(words_) for _ in range(28)) + "."  # noqa: E731
+        old, new_ones = [clause(n) for n in range(250)], [clause(n + 900) for n in range(200)]
+        start = time.monotonic()
+        merge(page(*old), ("Anne", page(*old[:50], *new_ones)), ("Ben", page(*old[:50])))
+        self.assertLess(time.monotonic() - start, 6)
 
 
 class Places(TestCase):

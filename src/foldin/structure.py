@@ -168,13 +168,33 @@ def _steps(base, copy, previous, in_cell):
 
 def newly_struck(base_story, copy_story):
     """Keys of the copy's paragraphs that are struck out with tracking and weren't already in ``base_story``."""
+    from collections import Counter
     from difflib import SequenceMatcher
 
     from foldin.changes import normalize
 
+    def says(para):
+        return normalize(para.original)[0]
+
     was, now = ([p for p in story.paras if p.struck_out] for story in (base_story, copy_story))
-    matches = SequenceMatcher(None, *([normalize(p.original)[0] for p in rows] for rows in (was, now)), autojunk=False).get_matching_blocks()
-    return {p.key for p in now} - {now[m.b + k].key for m in matches for k in range(m.size)}
+    before, after = Counter(map(says, was)), Counter(map(says, now))
+    if all(after[text] <= before[text] or not before[text] for text in after):
+        return {p.key for p in now if not before[says(p)]}
+    # A line like one that was struck out before is struck out too: what stands around them tells which is which.
+    read = [[(p.struck_out, says(p) if p.struck_out else normalize(p.text)[0]) for p in story.paras] for story in (base_story, copy_story)]
+    for match in SequenceMatcher(None, *read, autojunk=False).get_matching_blocks():
+        for k in range(match.size):
+            para = base_story.paras[match.a + k]
+            if para.struck_out:
+                was.remove(para)
+                now.remove(copy_story.paras[match.b + k])
+    for same_person in (True, False):
+        for para in was[:]:
+            found = next((p for p in now if says(p) == says(para) and (not same_person or p.mark_deleted_by == para.mark_deleted_by)), None)
+            if found is not None:
+                was.remove(para)
+                now.remove(found)
+    return {p.key for p in now}
 
 
 def line_up(base_story, copy_story, skip=()):

@@ -23,16 +23,13 @@ from foldin.changes import (
     joined_names,
     lost_in_clash,
     near,
+    nearest,
     normalize,
     para_index,
-    similarity,
     unplaced_change,
 )
 from foldin.formatting import Setting, appearance, describe
 from foldin.reading import W
-
-# A clause taken out in one place and put in elsewhere is a move when the two are at least this much alike.
-MOVED_SIMILARITY = 0.75
 
 
 @dataclass
@@ -111,15 +108,12 @@ def _tell_apart(changesets):
 
 def _moved_to(changes, para):
     """Where a copy puts a clause it took out of ``para``: the new clause that says the same, or nearly, and isn't beside the old place."""
-    def alike(item):
-        if normalize(item.text)[0] == normalize(para.text)[0]:
-            return 2.0
-        beside = para_index(item.after_key) in {para.index, para.index - 1}
-        return 0.0 if beside or len(para.text.split()) < SENTENCE_WORDS else similarity(para.text, item.text)
-
-    rows = [(alike(i), i) for i in changes if isinstance(i, ParaInsert) and i.kind == "para" and i.story == para.story]
-    best = max(rows, key=lambda row: row[0], default=(0.0, None))
-    return best[1] if para.text.strip() and best[0] >= MOVED_SIMILARITY else None
+    plain = normalize(para.text)[0]
+    rows = [i for i in changes if isinstance(i, ParaInsert) and i.kind == "para" and i.story == para.story]
+    if plain and (same := next((i for i in rows if len(i.text) < 2 * len(para.text) + 9 and normalize(i.text)[0] == plain), None)):
+        return same
+    found = nearest(para.text, [(i.text, i) for i in rows if para_index(i.after_key) not in {para.index, para.index - 1}])
+    return found[1] if found else None
 
 
 def _split_moves(placed, changesets, shared_by, paras):
@@ -128,7 +122,9 @@ def _split_moves(placed, changesets, shared_by, paras):
     rest, found = [], []
     for item in placed:
         people = shared_by(item) if isinstance(item, ParaDelete) and not item.row else [item]
-        places = {_identity(to) if (to := _moved_to(by_input[m.input].edits, paras[m.para_key])) is not None else None for m in people} if len(people) > 1 else {None}
+        # Short lines, such as "[Reserved]", come and go without being moved.
+        moves = len(people) > 1 and len(paras[item.para_key].text.split()) >= SENTENCE_WORDS
+        places = {(to.after_key, to.before, to.depth) if (to := _moved_to(by_input[m.input].edits, paras[m.para_key])) is not None else None for m in people} if moves else {None}
         if len(places) > 1:
             found.append(Collision(item.story, item.para_key, 0, len(paras[item.para_key].text), sorted(people, key=lambda m: m.input), False,
                                    tuple(dict.fromkeys(m.author for m in people))))
