@@ -1,0 +1,398 @@
+"""Carry a copy's changes from the version it was reviewed on to the current version.
+
+Changes to text that is unchanged since are moved to their new offsets.
+Changes to text that has changed since become collisions against the current
+version: the current text stays, and the copy's change goes in as a tracked
+change with a bubble. Changes to paragraphs removed since are unplaced.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import replace
+
+from lxml import etree
+
+from foldin.changes import (
+    PLAIN,
+    ChangeSet,
+    Collision,
+    Edit,
+    Format,
+    Layout,
+    NewComment,
+    NoteDelete,
+    NoteInsert,
+    Pairing,
+    ParaDelete,
+    ParaInsert,
+    Unplaced,
+    Unsupported,
+    _details_of,
+    _Looks,
+    apply_edits,
+    char_opcodes,
+    lost_in_clash,
+    near,
+    normalize,
+    pair_stories,
+    para_index,
+    to_raw,
+    unplaced_change,
+)
+from foldin.formatting import describe
+from foldin.reading import W
+
+SENTENCE_END = re.compile(r"[.!?;:]\s+")
+
+
+def _collides(text, start, end, region_start, region_end):
+    """Does an edit touch text that changed since, or sit in the same phrase as a change?"""
+    if end <= region_start and near(text, end, region_start) or region_end <= start and near(text, region_end, start):
+        return True
+    if start == end:
+        return region_start < start < region_end or region_start == region_end == start
+    if region_start == region_end:
+        return start < region_start < end
+    return start < region_end and region_start < end
+
+
+def _paras_of(block):
+    return getattr(block, "paras", None) or ([] if hasattr(block, "paras") else [block])
+
+
+def _map(base, current):
+    """Old paragraph key -> Pairing (current as base side), and old key -> nearest current key at or before it,
+    and old story name -> current story name (Word renumbers notes), and what was added since: (story, key of the paragraph before that both have) -> paragraphs, rows and tables."""
+    from foldin.structure import line_up
+
+    pairings, before, names, added = {}, {}, {}, {}
+    for current_name, name in pair_stories(current, base):
+        if current_name is None or name is None:
+            continue
+        names[name] = current_name
+        current_story, old_story = current.stories[current_name], base.stories[name]
+        new, shared = [], set()
+        for step in line_up(current_story, old_story):
+            now, old = step.base, step.copy
+            if step.action in {"delete", "row_delete", "table_delete"}:
+                new.append(now)
+            if step.action == "pair":
+                shared.add(now.index)
+                nb, ib = normalize(now.text)
+                nc, ic = normalize(old.text)
+                pairings[old.key] = Pairing(now, old, nb, ib, nc, ic, char_opcodes(nb, nc))
+                before[old.key] = now.key
+            elif step.action == "insert":
+                before[old.key] = now.key if now is not None else None
+            elif step.action in {"row_insert", "table_insert"}:
+                before.update({para.key: now.key if now is not None else None for para in old.paras})
+        for block in sorted((b for b in new if _paras_of(b)), key=lambda b: _paras_of(b)[0].index):
+            last = max((i for i in shared if i < _paras_of(block)[0].index), default=None)
+            added.setdefault((current_name, current_story.paras[last].key if last is not None else None), []).append(block)
+    return pairings, before, names, added
+
+
+def _regions(pairing):
+    """Changed regions as (old_start, old_end, current_start, current_end) raw offsets."""
+    old_length, current_length = len(pairing.copy.text), len(pairing.base.text)
+    return [(to_raw(pairing.ic, old_length, b1), to_raw(pairing.ic, old_length, b2),
+             to_raw(pairing.ib, current_length, a1), to_raw(pairing.ib, current_length, a2))
+            for tag, a1, a2, b1, b2 in pairing.opcodes if tag != "equal"]
+
+
+def _parts(pairing, start, end, items):
+    """The old text between two places with one person's edits made, as pieces that each look like one place in the current version."""
+    out, cursor = [], start
+
+    def kept(until):
+        previous = None
+        for position in range(cursor, until):
+            at = pairing.base_position(position)
+            run = pairing.base.runs[at] if at < len(pairing.base.runs) else None
+            if out and previous is not None and run is previous[0]:
+                out[-1] = (out[-1][0] + pairing.copy.text[position], *out[-1][1:])
+            else:
+                out.append((pairing.copy.text[position], at, ()))
+            previous = (run,)
+
+    for item in sorted(items, key=lambda e: (e.start, e.end)):
+        kept(max(item.start, cursor))
+        cursor = max(item.end, cursor)
+        if item.text:
+            out.append((item.text, pairing.base_position(item.start if item.start != item.end else max(0, item.start - 1)), item.settings))
+    kept(end)
+    return tuple(out)
+
+
+def _carry_paragraph(out, pairing, rows, current):
+    """Place one person's edits to one paragraph on the current version.
+
+    Edits to unchanged text move to their new offsets. Edits that touch text
+    changed since, and any of the same person's edits between them, become one
+    collision member whose wording is the old text with all of those edits
+    applied, so the person's version reads exactly as they wrote it.
+    """
+    now = pairing.base
+    groups = []  # [old_start, old_end, current_start, current_end, [edits]]
+    for item, hit in rows:
+        if not hit:
+            continue
+        start = pairing.base_position(item.start)
+        end = max(start, pairing.base_position(item.end, end=True)) if item.end != item.start else start
+        group = [min([item.start] + [r[0] for r in hit]), max([item.end] + [r[1] for r in hit]),
+                 min([start] + [r[2] for r in hit]), max([end] + [r[3] for r in hit]), [item]]
+        for other in [g for g in groups if g[0] <= group[1] and group[0] <= g[1]]:
+            groups.remove(other)
+            group = [min(group[0], other[0]), max(group[1], other[1]), min(group[2], other[2]), max(group[3], other[3]),
+                     other[4] + group[4]]
+        groups.append(group)
+    # The current version may already say what this person wants to say.
+    done = [g for g in groups if apply_edits(pairing.copy.text[g[0]:g[1]], g[4], g[0]) == now.text[g[2]:g[3]]]
+    groups = [g for g in groups if g not in done]
+    settled = {id(item) for g in done for item in g[4]}
+    looks = _Looks(current, current.stories[now.story], now)
+    for group, item in [(g, item) for g in done for item in g[4]]:
+        out.duplicates += 1
+        out.unplaced.extend(lost_in_clash(replace(item, story=now.story, para_key=now.key)))
+        before = [e for e in group[4] if e is not item and (e.start, e.end) <= (item.start, item.end)]
+        at = group[2] + len(apply_edits(pairing.copy.text[group[0]:item.start], before, group[0]))
+        if any(_settled(item.settings, looks.at(k)[1]) != () for k in range(at, at + len(item.text))):
+            out.unplaced.append(Unplaced(item.input, item.author, now.story, now.key, item.text, f"Formatting change by {item.author}", describe(item.settings)))
+    rows = [(item, hit) for item, hit in rows if id(item) not in settled]
+    if len(groups) > 1:
+        # One member per person per paragraph: two members from one person would be applied on top of each other.
+        groups = [[min(g[0] for g in groups), max(g[1] for g in groups), min(g[2] for g in groups), max(g[3] for g in groups),
+                   [item for g in groups for item in g[4]]]]
+    for group in groups:
+        old_text = pairing.copy.text
+        order = sorted(group[4], key=lambda e: (e.start, e.end))
+        if all(near(old_text, a.end, b.start) for a, b in zip(order, order[1:])):
+            continue
+        # Clashing edits in different places: widen to whole sentences, which read clearly where fragments would not.
+        ends = [m.end() for m in SENTENCE_END.finditer(old_text)]
+        sentence_start = max([0] + [b for b in ends if b <= group[0]])
+        sentence_end = min([b for b in ends if b >= group[1] and b > group[0]] + [len(old_text)])
+        group[2] = min(group[2], pairing.base_position(sentence_start))
+        group[3] = max(group[3], pairing.base_position(sentence_end, end=True) if sentence_end < len(old_text) else len(now.text))
+        group[0], group[1] = sentence_start, sentence_end
+    grouped = set()
+    for group in groups:
+        for item, hit in rows:
+            if not hit and item not in group[4] and group[0] <= item.start and item.end <= group[1]:
+                group[4].append(item)
+        grouped.update(id(item) for item in group[4])
+        old_start, old_end, span_start, span_end, items = group
+        wording = apply_edits(pairing.copy.text[old_start:old_end], items, old_start)
+        first = sorted(items, key=lambda e: (e.start, e.end))[0]
+        for item in items:
+            out.unplaced.extend(lost_in_clash(replace(item, story=now.story, para_key=now.key)))
+        member = replace(first, para_key=now.key, start=span_start, end=span_end, text=wording, settings=(),
+                         parts=_parts(pairing, old_start, old_end, items), **PLAIN)
+        out.collisions.append(Collision(first.story, now.key, span_start, span_end, [member], True))
+    for item, hit in rows:
+        if id(item) in grouped:
+            continue
+        start = pairing.base_position(item.start)
+        end = max(start, pairing.base_position(item.end, end=True)) if item.end != item.start else start
+        out.edits.append(replace(item, para_key=now.key, start=start, end=end))
+
+
+def _already_there(item, rows, current, earlier):
+    """What the current version has at this place that says the same as a new clause, row or table."""
+    if item.before:
+        return None
+    wanted = [normalize(t)[0] for t in item.texts or (item.text,)]
+    for block in rows:
+        paras = _paras_of(block)
+        story = current.stories[paras[0].story]
+        element = paras[0].element(story) if block is paras[0] else block.element
+        kind = {"p": "para", "tr": "row", "tbl": "table"}[etree.QName(element).localname]
+        if kind != item.kind or [normalize(p.text)[0] for p in paras] != wanted or len(list(element.iterancestors(W + "tbl"))) != item.depth:
+            continue
+        # Blank lines are all alike: only the very next one is the same one.
+        if any(wanted) or paras[0].index == (para_index(earlier) + 1 if earlier else 0):
+            return block
+    return None
+
+
+def _unlike(item, block, current):
+    """How a new clause, row or table differs from the same words that the current version already has."""
+    from foldin.changes import _links_in, _note
+    from foldin.planning import differences
+
+    paras = _paras_of(block)
+    story = current.stories[paras[0].story]
+    element = paras[0].element(story) if block is paras[0] else block.element
+    package = _details_of(current)[0]
+    links, _ = _links_in(element, package, story.part)
+    notes = tuple(n for para in paras for ref in para.notes if (n := _note(current, package, ref.kind, ref.id)) is not None)
+    theirs = replace(item, source_xml=etree.tostring(element, with_tail=False), links=links, notes=notes)
+    return [replace(u, para_key=paras[0].key) for u in differences(theirs, item)]
+
+
+def _settled(settings, now):
+    """The settings still to change, given what the current version has, or None when it was changed to something else since."""
+    out = []
+    for s in settings:
+        found = now.get(s.name, "")
+        if found == s.new:
+            continue
+        if found != s.old:
+            return None
+        out.append(s)
+    return tuple(out)
+
+
+def _carry_format(out, item, pairing, current):
+    """Place a formatting or link change on the words that are still there."""
+    package = _details_of(current)[0]
+    looks = _Looks(current, current.stories[pairing.base.story], pairing.base)
+    start, end = pairing.base_position(item.start), pairing.base_position(item.end, end=True)
+    moved = replace(item, story=pairing.base.story, para_key=pairing.base.key, start=start, end=max(start, end))
+    if start >= end:
+        out.unplaced.append(unplaced_change(replace(moved, para_key=pairing.base.key)))
+        return
+    if any(s.name == "rStyle" and s.new and not package.has_style(s.new) for s in item.settings):
+        out.unplaced.append(unplaced_change(moved))
+        return
+    if isinstance(item, Edit):
+        links = {looks.at(k)[2] for k in range(start, end)}
+        text = pairing.base.text[start:end]
+        if links == {item.link}:
+            out.duplicates += 1
+        elif links == {item.old_link}:
+            out.edits.append(replace(moved, text=text))
+        else:
+            out.unplaced.append(unplaced_change(replace(moved, text=text)))
+        return
+    rows = []
+    for position in range(start, end):
+        settings = _settled(item.settings, looks.at(position)[1])
+        if settings is None:
+            out.unplaced.append(unplaced_change(moved))
+            return
+        if rows and rows[-1][2] == settings:
+            rows[-1][1] = position + 1
+        else:
+            rows.append([position, position + 1, settings])
+    rows = [row for row in rows if row[2]]
+    out.duplicates += not rows
+    out.others.extend(replace(moved, start=a, end=b, settings=settings) for a, b, settings in rows)
+
+
+def _carry_layout(out, item, pairing, base, current):
+    from foldin.formatting import paragraph_state
+
+    now, (package, _), (old_package, _) = pairing.base, _details_of(current), _details_of(base)
+    simple, nested = paragraph_state(now.element(current.stories[now.story]), package)
+    settings = _settled(item.settings, {**simple, **nested})
+    moved = replace(item, story=now.story, para_key=now.key)
+    wanted = {s.name: s.new for s in item.settings if s.new}
+    missing = "pStyle/val" in wanted and not package.has_style(wanted["pStyle/val"])
+    if "numPr" in wanted:
+        number = wanted["numPr"].split("/")
+        missing = missing or package.level(*number) != old_package.level(*number)
+    if settings is None or missing:
+        out.unplaced.append(unplaced_change(moved))
+    elif settings:
+        out.others.append(replace(moved, settings=settings))
+    else:
+        out.duplicates += 1
+
+
+def _carry_others(out, changes, pairings, names, base, current):
+    for item in changes.others:
+        if isinstance(item, NoteDelete) and item.note_story not in names:
+            continue  # the current version has already lost the note
+        pairing = pairings.get(item.para_key)
+        if pairing is None:
+            out.unplaced.append(replace(unplaced_change(item), story=names.get(item.story, item.story), para_key=None))
+        elif isinstance(item, Format):
+            _carry_format(out, item, pairing, current)
+        elif isinstance(item, Layout):
+            _carry_layout(out, item, pairing, base, current)
+        elif isinstance(item, NoteInsert):
+            out.others.append(replace(item, story=pairing.base.story, para_key=pairing.base.key, offset=pairing.base_position(item.offset, end=True)))
+        else:
+            out.others.append(replace(item, story=pairing.base.story, para_key=pairing.base.key, note_story=names[item.note_story]))
+
+
+def carry(changes: ChangeSet, base, current) -> ChangeSet:
+    if base is current:
+        return changes
+    pairings, before, names, added = _map(base, current)
+    base_paras = {p.key: p for story in base.stories.values() for p in story.paras}
+    current_paras = {p.key: p for story in current.stories.values() for p in story.paras}
+    out = ChangeSet(changes.input, [], [], [], list(changes.collisions), list(changes.unplaced),
+                    changes.ignored)
+    _carry_others(out, changes, pairings, names, base, current)
+    lost, by_para, reached = {}, {}, {}
+    for item in changes.edits:
+        if isinstance(item, ParaInsert) and item.story not in names:
+            out.unplaced.append(Unplaced(changes.input, item.author, item.story, None, item.text, "paragraph removed since"))
+            continue
+        item = replace(item, story=names.get(item.story, item.story))
+        if isinstance(item, ParaInsert):
+            pairing = pairings.get(item.after_key)
+            if pairing is None and (item.kind == "row" or item.depth):
+                out.unplaced.append(Unplaced(changes.input, item.author, item.story, before.get(item.after_key), item.text, "paragraph removed since"))
+                continue
+            after = before.get(item.after_key) if item.after_key else None
+            gap = (item.story, after)
+            # What this person wrote after a clause that the current version has too stays after it.
+            item = replace(item, after_key=after if item.before else reached.get(gap, after))
+            same = _already_there(item, added.get(gap, []), current, item.after_key)
+            if same is None:
+                out.edits.append(item)
+                continue
+            added[gap].remove(same)
+            reached[gap] = max(item.after_key or "", _paras_of(same)[-1].key, key=para_index)
+            out.duplicates += 1
+            out.unplaced.extend(_unlike(item, same, current))
+            continue
+        pairing = pairings.get(item.para_key)
+        if pairing is None:
+            if isinstance(item, Edit) and item.relink:
+                out.unplaced.append(replace(unplaced_change(item), para_key=None))
+            elif isinstance(item, Edit):
+                lost.setdefault(item.para_key, []).append(item)
+            continue  # a paragraph deleted by the copy and also removed since needs nothing
+        if isinstance(item, Edit) and item.relink:
+            _carry_format(out, item, pairing, current)
+            continue
+        now = pairing.base
+        regions = _regions(pairing)
+        if isinstance(item, ParaDelete):
+            placed = replace(item, para_key=now.key, row=(before.get(item.row) or now.key) if item.row else None)
+            if regions:
+                out.collisions.append(Collision(item.story, now.key, 0, len(now.text), [replace(placed, was=pairing.copy.text)], True))
+            else:
+                out.edits.append(placed)
+            continue
+        hit = [r for r in regions if _collides(pairing.copy.text, item.start, item.end, r[0], r[1])]
+        # One person at a time: a combined draft holds several people's changes, and each keeps their own version.
+        by_para.setdefault((item.para_key, item.author), (pairing, []))[1].append((item, hit))
+    for pairing, rows in by_para.values():
+        _carry_paragraph(out, pairing, rows, current)
+    for key, edits in lost.items():
+        para = base_paras[key]
+        first = edits[0]
+        out.unplaced.append(Unplaced(changes.input, first.author, para.story, None, apply_edits(para.text, edits),
+                                     "paragraph removed since"))
+    for comment in changes.comments:
+        pairing = pairings.get(comment.para_key)
+        if pairing is not None:
+            start = pairing.base_position(comment.start)
+            end = max(start, pairing.base_position(comment.end, end=True))
+            out.comments.append(replace(comment, para_key=pairing.base.key, start=start, end=end))
+            continue
+        anchor = current_paras.get(before.get(comment.para_key)) or next(iter(current_paras.values()), None)
+        if anchor is not None:
+            out.comments.append(NewComment(comment.input, anchor.story, anchor.key, len(anchor.text), len(anchor.text), comment.ref,
+                                           comment.parent_key))
+    for item in changes.unsupported:
+        key = item.para_key
+        mapped = pairings[key].base.key if key in pairings else None
+        out.unsupported.append(Unsupported(item.input, names.get(item.story, item.story), mapped, item.description, item.wording, item.detail))
+    return out

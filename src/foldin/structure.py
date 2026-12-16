@@ -1,0 +1,171 @@
+"""Line up two versions of a story: paragraphs, and tables row by row.
+
+Cells hold short words that repeat ("month", "£100"), so tables are paired
+first, then their rows, then the cells of each row. A new row is found as a
+row, never as a few stray paragraphs.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from foldin.reading import DELETIONS, INSERTIONS, W, story_paragraphs
+
+
+@dataclass(eq=False)
+class Row:
+    element: object
+    cells: list  # one list of paragraphs and tables per cell
+    paras: list
+    text: str
+    deleted_by: str | None = None
+    inserted_by: str | None = None
+
+
+@dataclass(eq=False)
+class Table:
+    element: object
+    rows: list
+    paras: list
+    text: str
+
+
+@dataclass(eq=False)
+class Step:
+    """One step of a line-up, in document order."""
+    # "pair" | "delete" | "insert" (paragraphs), "row_delete" | "row_insert", "table_delete" | "table_insert",
+    # "table" (two versions of one table), "column" (cells only one side has)
+    action: str
+    base: object = None  # the base paragraph, row or table; for an insertion, the base paragraph it goes after
+    copy: object = None
+    before: bool = False  # the insertion goes before ``base``, not after it
+    in_cell: bool = False
+    author: str | None = None
+    skip: list = field(default_factory=list)  # for "table": rows only one side has
+
+
+def _mark(row, tags):
+    return next((m.get(W + "author", "") for m in row.iterfind(f"{W}trPr/*") if m.tag in tags), None)
+
+
+def _nearest(element, tag):
+    return next(element.iterancestors(tag), None)
+
+
+def _blocks(container, paras):
+    out = []
+    for child in container:
+        if child.tag == W + "p":
+            if child in paras:
+                out.append(paras[child])
+        elif child.tag == W + "tbl":
+            rows = []
+            for element in child.iter(W + "tr"):
+                if _nearest(element, W + "tbl") is not child:
+                    continue
+                cells = [_blocks(cell, paras) for cell in element.iter(W + "tc") if _nearest(cell, W + "tr") is element]
+                flat = [p for cell in cells for p in _flat(cell)]
+                gone = _mark(element, DELETIONS)
+                # A row deleted with tracking reads as empty; its old words show which row it is.
+                text = " | ".join(p.text if gone is None else p.original for p in flat)
+                rows.append(Row(element, cells, flat, text, gone, _mark(element, INSERTIONS)))
+            flat = [p for row in rows for p in row.paras]
+            out.append(Table(child, rows, flat, "\n".join(row.text for row in rows)))
+        elif isinstance(child.tag, str) and len(child):
+            out.extend(_blocks(child, paras))
+    return out
+
+
+def _flat(blocks):
+    return [p for block in blocks for p in (block.paras if isinstance(block, Table) else [block])]
+
+
+def blocks(story, skip=()):
+    """The paragraphs and tables of a story, without the paragraphs whose keys are in ``skip``."""
+    paras = {}
+    for element, para in zip(story_paragraphs(story.root), story.paras):
+        # The paragraphs of a row deleted with tracking stay, so the row can be recognised.
+        if para.key not in skip or any(_mark(row, DELETIONS) is not None for row in element.iterancestors(W + "tr")):
+            paras[element] = para
+    return _blocks(story.root, paras)
+
+
+def _paragraph_steps(base, copy, previous, in_cell):
+    """Line up two runs of blocks that share no table. ``previous`` is the base paragraph before them."""
+    from foldin.changes import align
+
+    first = next(iter(_flat(base)), None)
+
+    def insertion(action, after, item):
+        if after is None:
+            after = previous
+        if after is None and in_cell:
+            return Step(action, first, item, before=True, in_cell=True)
+        return Step(action, after, item, in_cell=in_cell)
+
+    steps, at = [], {}
+    for action, b, c in align([p for p in base if not isinstance(p, Table)], [p for p in copy if not isinstance(p, Table)]):
+        step = insertion(action, b, c) if action == "insert" else Step(action, b, c, in_cell=in_cell)
+        if c is not None:
+            at[id(c)] = step
+        steps.append(step)
+    last = None
+    for block in copy:
+        if isinstance(block, Table):
+            step = insertion("table_insert", last.base if last is not None and not last.before else None, block)
+            steps.insert(steps.index(last) + 1 if last is not None else 0, step)
+            last = step
+        else:
+            last = at[id(block)]
+    steps.extend(Step("table_delete", block) for block in base if isinstance(block, Table))
+    return steps
+
+
+def _table_steps(base, copy):
+    from foldin.changes import align
+
+    steps, skip = [], []
+    for action, b, c in align(base.rows, copy.rows):
+        if action == "delete" or action == "pair" and c.deleted_by is not None and b.deleted_by is None:
+            skip += [b.element] + ([c.element] if c is not None else [])
+            steps.append(Step("row_delete", b, c, author=c.deleted_by if c is not None else None))
+        elif action == "insert":
+            skip.append(c.element)
+            if b is not None and b.paras:
+                steps.append(Step("row_insert", b.paras[-1], c))
+            else:
+                steps.append(Step("row_insert", base.paras[0] if base.paras else None, c, before=True))
+        elif len(b.cells) == len(c.cells):
+            for ours, theirs in zip(b.cells, c.cells):
+                steps.extend(_steps(ours, theirs, None, True))
+        else:
+            whole = [[Row(None, [cell], _flat(cell), " ".join(p.text for p in _flat(cell))) for cell in row.cells] for row in (b, c)]
+            for kind, ours, theirs in align(*whole):
+                if kind == "pair":
+                    steps.extend(_steps(ours.cells[0], theirs.cells[0], None, True))
+                else:
+                    steps.append(Step("column", ours, theirs))
+    steps.append(Step("table", base, copy, skip=skip))
+    return steps
+
+
+def _steps(base, copy, previous, in_cell):
+    from foldin.changes import align
+
+    ours, theirs = [b for b in base if isinstance(b, Table)], [c for c in copy if isinstance(c, Table)]
+    out, i, j = [], 0, 0
+    pairs = [(b, c) for action, b, c in align(ours, theirs) if action == "pair"]
+    for b, c in [*pairs, (None, None)]:
+        end_i = next((k for k, x in enumerate(base) if x is b), len(base))
+        end_j = next((k for k, x in enumerate(copy) if x is c), len(copy))
+        out.extend(_paragraph_steps(base[i:end_i], copy[j:end_j], previous, in_cell))
+        if b is not None:
+            out.extend(_table_steps(b, c))
+            previous = b.paras[-1] if b.paras else previous
+        i, j = end_i + 1, end_j + 1
+    return out
+
+
+def line_up(base_story, copy_story, skip=()):
+    """Steps that turn ``base_story`` into ``copy_story``, leaving out the copy's paragraphs in ``skip``."""
+    return _steps(blocks(base_story), blocks(copy_story, skip), None, False)

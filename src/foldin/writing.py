@@ -1,0 +1,1226 @@
+"""Write a merge plan into the current version's own Word package.
+
+The current document is edited in place, so its styles, numbering, sections
+and everything the plan doesn't touch stay as they were. Each change becomes
+standard revision markup (w:ins, w:del, w:rPrChange, w:pPrChange) under its
+author's name. Word has no mark for a changed link, so the linked words are
+struck through and written again with the new link. Each run
+is wrapped on its own, so hyperlinks, content controls and smart tags keep
+their structure. The engine's own notes are ordinary Word comments.
+
+Text inside an existing tracked change is never edited: such changes are
+listed as unplaced instead.
+"""
+
+from __future__ import annotations
+
+import io
+import posixpath
+import re
+import zipfile
+from copy import deepcopy
+from dataclasses import dataclass
+
+from lxml import etree
+
+from foldin.changes import (
+    BLOCK_WRAPPERS,
+    SIGNED,
+    Collision,
+    Edit,
+    Format,
+    Layout,
+    NoteDelete,
+    NoteInsert,
+    ParaDelete,
+    ParaInsert,
+    Unplaced,
+    apply_edits,
+    collision_deleter,
+    collision_owners,
+    collision_sides,
+    collision_versions,
+    joined_names,
+    normalize,
+    unplaced_change,
+    wrappers,
+)
+from foldin.formatting import change_paragraph, change_run, set_run
+from foldin.reading import AUTOMATIC_FIELDS, DELETIONS, MC, NOTES, W14, W15, W_NS, W, find_path, read_docx, walk
+
+XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PKG_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+W14_NS = W14[1:-1]
+W15_NS = W15[1:-1]
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+REVISIONS = {W + "ins", W + "del", W + "moveTo", W + "moveFrom"}
+# Elements whose children are paragraphs and tables.
+CONTAINERS = {W + t for t in ("body", "tc", "footnote", "endnote", "hdr", "ftr", "txbxContent", *BLOCK_WRAPPERS)}
+# The marks around words moved with tracking.
+MOVE_RANGES = {W + f"move{side}Range{end}" for side in ("From", "To") for end in ("Start", "End")}
+COMMENTS_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
+EXTENDED_TYPE = "http://schemas.microsoft.com/office/2011/relationships/commentsExtended"
+LINK_TYPE = f"{R_NS}/hyperlink"
+NOTE_CONTENT = "application/vnd.openxmlformats-officedocument.wordprocessingml.{}s+xml"
+COMMENTS_CONTENT = "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"
+EXTENDED_CONTENT = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"
+NEW_PART_DATE = (2026, 1, 1, 0, 0, 0)
+PARSER = etree.XMLParser(resolve_entities=False, huge_tree=True)
+
+
+def collision_note(authors, versions, *, current_text=None, added=False, deletion=True):
+    """The note on a collision: who collided, what to do, and each person's wording.
+
+    ``added`` is for new clauses, which may both stay. ``deletion`` says
+    whether there is a struck-out text to settle as well.
+    """
+    people, wordings = joined_names(authors), [v for v in versions if v]
+    other = "the others" if len(wordings) > 2 else "the other"
+    choose = f"accept the wording you want and reject {other}"
+    if len(wordings) < 2:
+        only = next((a for a, v in zip(authors, versions) if v), None)
+        choose = f"accept {only}'s wording, or reject it to leave the text out" if only else "nothing else is needed"
+    elif len(wordings) < len(versions):
+        choose += ", or reject them all to leave the text out"
+    if added:
+        one = "the ones" if len(authors) > 2 else "the one"
+        first = f"{people} each added something new here. Accept {'them all' if len(authors) > 2 else 'both'} if they work together, or reject {one} you don't want."
+    elif current_text is not None and len(versions) == 1:
+        both = deletion and wordings
+        first = (f"This text has changed since {people} saw it. To keep the current version, reject {'both changes' if both else 'the change'}. "
+                 f"To use {people}'s {'wording' if wordings else 'deletion'}, accept {'both' if both else 'it'}.")
+    elif current_text is not None:
+        first = (f"This text has changed since {people} saw it, and they changed it differently. To keep the current version, reject everything. "
+                 f"Otherwise {'accept the deletion, then ' if deletion else ''}{choose}.")
+    elif deletion:
+        first = f"{people} changed this text differently. Accept the deletion, {'' if len(wordings) == len(versions) else 'then '}{choose}."
+    else:
+        first = f"{people} each added different words here. {choose[0].upper()}{choose[1:]}."
+    lines = [first]
+    if current_text is not None:
+        lines.append(f'Current version: "{current_text}"')
+    for author, version in zip(authors, versions):
+        lines.append(f"{author}: deleted it" if not version else f'{author}: "{version}"')
+    return lines
+
+
+# Changes that aren't words: the note names the kind of change, since quoting the text alone would look like nothing changed.
+KINDS = ("Formatting", "Paragraph layout", "Numbering", "Image", "Link", "Field", "Equation", "Page setup", "Table layout", "Style", "Other")
+
+
+def unplaced_note(unplaced):
+    kind = next((k for k in KINDS if unplaced.reason.startswith(f"{k} change by ")), None)
+    if kind is not None:
+        where = f' It affects: "{unplaced.wording}"' if unplaced.wording.strip() else ""
+        detail = f" ({unplaced.detail})" if unplaced.detail else ""
+        return [f"Couldn't place this change from {unplaced.author}: {kind.lower()} change{detail}.{where}"]
+    removed = re.match(r"Removed (footnote|endnote) by ", unplaced.reason)
+    if removed:
+        return [f'Couldn\'t place this change from {unplaced.author}. They removed a {removed[1]}: "{unplaced.wording}"']
+    added = re.match(r"New (\w+) by ", unplaced.reason)
+    if added:
+        return [f'Couldn\'t place this change from {unplaced.author}. They added a {added[1]}: "{unplaced.wording}"']
+    if unplaced.reason == "deleted":
+        return [f'Couldn\'t place this change from {unplaced.author}. They deleted: "{unplaced.wording}"']
+    return [f'Couldn\'t place this change from {unplaced.author}. Their wording was: "{unplaced.wording}"']
+
+
+def _climb(element):
+    """The outermost revision wrapper around a run, so new content never nests inside one."""
+    while element.getparent() is not None and element.getparent().tag in REVISIONS:
+        element = element.getparent()
+    return element
+
+
+@dataclass
+class _Field:
+    """A field with its start and end in one paragraph: the runs it takes up and the text it shows."""
+    runs: list
+    shown: list
+    code: str = ""
+    result: bool = False
+
+    @property
+    def automatic(self):
+        return (self.code.split() or [""])[0].upper() in AUTOMATIC_FIELDS
+
+
+def _spell_out(simple):
+    """Write a w:fldSimple as begin, code and end marks, which can be struck out with tracking."""
+    def mark(kind):
+        run = etree.Element(W + "r")
+        etree.SubElement(run, W + "fldChar").set(W + "fldCharType", kind)
+        return run
+
+    code = etree.Element(W + "r")
+    node = etree.SubElement(code, W + "instrText")
+    node.text = simple.get(W + "instr", "")
+    node.set(XML_SPACE, "preserve")
+    for element in (mark("begin"), code, mark("separate"), *list(simple), mark("end")):
+        simple.addprevious(element)
+    simple.getparent().remove(simple)
+
+
+class _Paragraph:
+    """Character-offset surgery on one w:p, in accepted-view offsets."""
+
+    def __init__(self, element):
+        self.p = element
+
+    def events(self):
+        out, offset = [], 0
+        for event in walk(self.p):
+            if event.kind != "text":
+                continue
+            out.append((event, offset, offset + len(event.text)))
+            offset += len(event.text)
+        return out
+
+    @staticmethod
+    def _split_run(run, node, k):
+        children = list(run)
+        index = children.index(node)
+        second = deepcopy(run)
+        second_children = list(second)
+        text = node.text or ""
+        for child in children[index + 1:]:
+            run.remove(child)
+        if k == 0:
+            run.remove(node)
+        else:
+            node.text = text[:k]
+            node.set(XML_SPACE, "preserve")
+        for child in second_children[:index]:
+            if child.tag != W + "rPr":
+                second.remove(child)
+        if k:
+            second_children[index].text = text[k:]
+            second_children[index].set(XML_SPACE, "preserve")
+        run.addnext(second)
+
+    def split_at(self, x):
+        for event, start, end in self.events():
+            run = event.node.getparent()
+            if start < x < end:
+                self._split_run(run, event.node, x - start)
+                return
+            if start == x:
+                before = [c for c in run[:list(run).index(event.node)] if c.tag != W + "rPr"]
+                if before:
+                    self._split_run(run, event.node, 0)
+                return
+
+    def runs_between(self, start, end):
+        self.split_at(end)
+        self.split_at(start)
+        runs = []
+        for event, s, e in self.events():
+            if start <= s and e <= end and s < e:
+                run = event.node.getparent()
+                if run not in runs:
+                    runs.append(run)
+        return runs
+
+    def run_ending_at(self, x):
+        found = None
+        for event, start, end in self.events():
+            if end == x and start < end:
+                found = event.node.getparent()
+        return found
+
+    def own_runs(self):
+        return [r for r in self.p.iter(W + "r") if next(r.iterancestors(W + "p")) is self.p]
+
+    def fields(self):
+        """(whole fields, runs of fields that go on into another paragraph)."""
+        open_fields, whole, partial = [], [], []
+        for run in self.own_runs():
+            touched = list(open_fields)
+            for node in run:
+                kind = node.get(W + "fldCharType") if node.tag == W + "fldChar" else None
+                if kind == "begin":
+                    open_fields.append(_Field([], []))
+                    touched.append(open_fields[-1])
+                elif kind == "separate" and open_fields:
+                    open_fields[-1].result = True
+                elif kind == "end":
+                    (whole.append(open_fields.pop()) if open_fields else partial.append(run))
+                elif node.tag == W + "instrText" and open_fields:
+                    open_fields[-1].code += node.text or ""
+                elif node.tag == W + "t" and not any(a.tag in DELETIONS for a in run.iterancestors()):
+                    for field in open_fields:
+                        field.shown.append(run)
+            for field in touched:
+                field.runs.append(run)
+        return whole, partial + [r for f in open_fields for r in f.runs]
+
+    def with_fields(self, runs):
+        """``runs`` and the rest of every field whose whole result is among them. A live field would write its result again."""
+        for simple in [a for r in runs for a in r.iterancestors(W + "fldSimple")]:
+            if simple.getparent() is not None and all(r in runs for r in simple.iter(W + "r")):
+                _spell_out(simple)
+        taken = {id(r) for r in runs}
+        for field in self.fields()[0]:
+            if field.shown and all(id(r) in taken for r in field.shown):
+                taken.update(id(r) for r in field.runs)
+        return [r for r in self.own_runs() if id(r) in taken]
+
+    def out_of_field(self, anchor):
+        """The end of the field that ``anchor`` ends, or ``anchor``. Word writes over new words inside a cross-reference."""
+        inside = lambda run: run is anchor or any(a is anchor for a in run.iterancestors())  # noqa: E731
+        simple = next((a for a in anchor.iterancestors(W + "fldSimple")), None)
+        if simple is not None and inside(list(simple.iter(W + "r"))[-1]):
+            return simple
+        for field in self.fields()[0]:
+            if field.automatic and field.shown and inside(field.shown[-1]) and not inside(field.runs[-1]):
+                anchor = _climb(field.runs[-1])
+        return anchor
+
+    def run_covering(self, x):
+        for event, start, end in self.events():
+            if start <= x < end:
+                return event.node.getparent()
+        return None
+
+    @staticmethod
+    def out_of_link(anchor):
+        """The place just after ``anchor`` and outside any link. Words after it keep the link."""
+        link = next((a for a in anchor.iterancestors() if a.tag in {W + "hyperlink", W + "p"}), None)
+        if link is None or link.tag == W + "p":
+            return anchor
+        while anchor.getparent() is not link:
+            anchor = anchor.getparent()
+        rest = list(anchor.itersiblings())
+        if rest:
+            second = etree.Element(link.tag, dict(link.attrib), nsmap=link.nsmap)
+            second.extend(rest)
+            link.addnext(second)
+        return link
+
+    def place_after_offset(self, x, elements, *, outside_link=False, past_note=False):
+        """Put ``elements`` at offset ``x``: after the run that ends there, or before the first run."""
+        self.split_at(x)
+        anchor = self.run_ending_at(x) if x else None
+        if anchor is not None:
+            anchor = self.out_of_field(_climb(anchor))
+            if outside_link:
+                anchor = self.out_of_link(anchor)
+            following = anchor.getnext()
+            while past_note and following is not None and next(following.iter(*NOTES), None) is not None:
+                anchor, following = following, following.getnext()
+            for element in reversed(elements):
+                anchor.addnext(element)
+            return
+        index = 1 if len(self.p) and self.p[0].tag == W + "pPr" else 0
+        for element in reversed(elements):
+            self.p.insert(index, element)
+
+
+class _Writer:
+    def __init__(self, raw, plan, when, signed=SIGNED):
+        self.raw = raw
+        self.plan = plan
+        self.when = when
+        self.signed = signed
+        self.created = []
+        self.replacements = {}  # a clause struck out whole -> the last wording written after it
+        # Which inputs each new revision belongs to; the merge check accepts one input's revisions at a time.
+        self.owners, self.owning = {}, set()
+        self.view = read_docx(raw)
+        self.archive = zipfile.ZipFile(io.BytesIO(raw))
+        self.names = self.archive.namelist()
+        self.trees = {}
+        self.paras, self.elements, self.stories = {}, {}, {}
+        for name, story in self.view.stories.items():
+            tree = self._tree(story.part)
+            self.stories[name] = story
+            for para in story.paras:
+                self.paras[para.key] = para
+                self.elements[para.key] = find_path(tree, para.element_path)
+        self.comments = self._tree("word/comments.xml", create="comments")
+        self.extended = self._tree("word/commentsExtended.xml", create="extended")
+        ids = [int(v) for tree in self.trees.values() for v in tree.xpath("//@w:id", namespaces={"w": W_NS}) if v.lstrip("-").isdigit()]
+        self.next_revision = max(ids, default=0) + 1
+        comment_ids = [int(c.get(W + "id")) for c in self.comments.getroot().iter(W + "comment")]
+        self.next_comment = max(comment_ids, default=-1) + 1
+        para_ids = [int(v, 16) for tree in self.trees.values()
+                    for v in tree.xpath("//@w14:paraId | //@w14:textId", namespaces={"w14": W14_NS})]
+        self.next_para_id = max(para_ids + [0x00A00000]) + 1
+        self.new_comment_ids = {}  # (input, copy comment id) -> (new id, para id)
+        self.relationships = {}  # part -> its relationships, once something is added
+
+    # Package plumbing -------------------------------------------------
+
+    def _tree(self, part, create=None):
+        if part in self.trees:
+            return self.trees[part]
+        if part in self.names:
+            tree = etree.fromstring(self.archive.read(part), parser=PARSER).getroottree()
+        elif create == "comments":
+            root = etree.Element(W + "comments", nsmap={"w": W_NS, "w14": W14_NS, "mc": MC_NS})
+            root.set(f"{{{MC_NS}}}Ignorable", "w14")
+            tree = root.getroottree()
+            self.created.append(("word/comments.xml", COMMENTS_TYPE, "comments.xml", COMMENTS_CONTENT))
+        elif create == "extended":
+            root = etree.Element(W15 + "commentsEx", nsmap={"w15": W15_NS, "mc": MC_NS})
+            root.set(f"{{{MC_NS}}}Ignorable", "w15")
+            tree = root.getroottree()
+            self.created.append(("word/commentsExtended.xml", EXTENDED_TYPE, "commentsExtended.xml", EXTENDED_CONTENT))
+        else:
+            raise KeyError(part)
+        self.trees[part] = tree
+        return tree
+
+    def _relationships(self, part):
+        if part not in self.relationships:
+            folder, name = posixpath.split(part)
+            path = f"{folder}/_rels/{name}.rels"
+            root = etree.fromstring(self.archive.read(path), parser=PARSER) if path in self.names else etree.Element(f"{{{PKG_NS}}}Relationships", nsmap={None: PKG_NS})
+            self.relationships[part] = (path, root)
+        return self.relationships[part][1]
+
+    def _relate(self, part, kind, target, *, external=False):
+        """The id of the relationship from ``part`` to ``target``, added if there is none."""
+        root = self._relationships(part)
+        for row in root:
+            if (row.get("Type"), row.get("Target"), row.get("TargetMode") == "External") == (kind, target, external):
+                return row.get("Id")
+        numbers = [int(row.get("Id")[3:]) for row in root if row.get("Id", "").startswith("rId") and row.get("Id")[3:].isdigit()]
+        row = etree.SubElement(root, f"{{{PKG_NS}}}Relationship", {"Id": f"rId{max(numbers, default=0) + 1}", "Type": kind, "Target": target})
+        if external:
+            row.set("TargetMode", "External")
+        return row.get("Id")
+
+    def _link(self, part, link):
+        """An empty w:hyperlink to (address, bookmark), or None when there is no link."""
+        address, bookmark = link
+        if not address and not bookmark:
+            return None
+        element = etree.Element(W + "hyperlink", nsmap={"r": R_NS})
+        if address:
+            element.set(f"{{{R_NS}}}id", self._relate(part, LINK_TYPE, address, external=True))
+        if bookmark:
+            element.set(W + "anchor", bookmark)
+        element.set(W + "history", "1")
+        return element
+
+    def _has_style(self, style_id):
+        if "word/styles.xml" not in self.names:
+            return False
+        return any(s.get(W + "styleId") == style_id for s in self._tree("word/styles.xml").getroot().iter(W + "style"))
+
+    def _revision(self, tag, author, date=None):
+        element = etree.Element(W + tag)
+        self.owners[str(self.next_revision)] = set(self.owning)
+        element.set(W + "id", str(self.next_revision))
+        element.set(W + "author", author or "Unknown")
+        element.set(W + "date", date or self.when)
+        self.next_revision += 1
+        return element
+
+    def _para_id(self):
+        value = f"{self.next_para_id:08X}"
+        self.next_para_id += 1
+        return value
+
+    def _uses_para_ids(self):
+        return self.comments.getroot().nsmap.get("w14") == W14_NS
+
+    def _add_comment(self, element, *, parent_para_id=None):
+        """Append a w:comment, give it a fresh id and paragraph ids, and record it in commentsExtended."""
+        comment_id = self.next_comment
+        self.next_comment += 1
+        element.set(W + "id", str(comment_id))
+        if element.find(W + "p") is None:
+            etree.SubElement(element, W + "p")  # Word needs one
+        last = None
+        if self._uses_para_ids():
+            for paragraph in element.iter(W + "p"):
+                last = self._para_id()
+                paragraph.set(W14 + "paraId", last)
+                paragraph.set(W14 + "textId", "77777777")
+            entry = etree.SubElement(self.extended.getroot(), W15 + "commentEx")
+            entry.set(W15 + "paraId", last)
+            if parent_para_id:
+                entry.set(W15 + "paraIdParent", parent_para_id)
+            entry.set(W15 + "done", "0")
+        self.comments.getroot().append(element)
+        return comment_id, last
+
+    def _signed_comment(self, lines):
+        element = etree.Element(W + "comment")
+        element.set(W + "author", self.signed)
+        element.set(W + "initials", self.signed[:1])
+        element.set(W + "date", self.when)
+        for line in lines:
+            paragraph = etree.SubElement(element, W + "p")
+            run = etree.SubElement(paragraph, W + "r")
+            text = etree.SubElement(run, W + "t")
+            text.text = line
+            text.set(XML_SPACE, "preserve")
+        return self._add_comment(element)[0]
+
+    @staticmethod
+    def _markers(comment_id):
+        start = etree.Element(W + "commentRangeStart")
+        start.set(W + "id", str(comment_id))
+        end = etree.Element(W + "commentRangeEnd")
+        end.set(W + "id", str(comment_id))
+        reference = etree.Element(W + "r")
+        etree.SubElement(reference, W + "commentReference").set(W + "id", str(comment_id))
+        return start, end, reference
+
+    def _beside(self, story, para_key=None):
+        """The body paragraph that carries notes about ``story``, and words saying where the change is.
+
+        Word has no comments in headers and footers, and a file with a comment
+        there, or in a footnote, may not open. Such notes go in the body: at
+        the footnote's reference, or at the first paragraph.
+        """
+        body = self.stories["body"].paras
+        if story == "body" or story not in self.stories:
+            key = para_key if para_key in self.paras else (body[0].key if body else None)
+            return (self.elements[key] if key else None), ""
+        kind, _, name = story.partition(":")
+        if kind in {"footnote", "endnote"}:
+            for para in body:
+                if any(n.get(W + "id") == name for n in self.elements[para.key].iter(W + f"{kind}Reference")):
+                    return self.elements[para.key], f"In the {kind} here: "
+        if kind == "box" and self.stories[story].paras and self.stories[story].part == "word/document.xml":
+            holder = [a for a in self.elements[self.stories[story].paras[0].key].iterancestors(W + "p")][-1:]
+            if holder:
+                return holder[0], "In the text box here: "
+        return (self.elements[body[0].key] if body else None), "In a text box: " if kind == "box" else f"In a {kind}: "
+
+    def _note_beside(self, lines, story, para_key=None):
+        """A note of ours at the end of a body paragraph, after any field that ends it."""
+        element, where = self._beside(story, para_key)
+        if element is not None:
+            element.extend(self._markers(self._signed_comment([where + lines[0], *lines[1:]])))
+
+    # Screening --------------------------------------------------------
+
+    def _touches_revision(self, key, start, end):
+        para = self.paras.get(key)
+        if para is None:
+            return True
+        if para.struck_out or any(para.in_revision[start:end]):
+            return True
+        if any(start < span.offset < end for span in para.deleted):
+            return True
+        if start == end and 0 < start < len(para.text) and para.in_revision[start - 1] and para.in_revision[start]:
+            return True
+        return False
+
+    def _blocked(self, item):
+        """Formatting, layout and footnotes can't change where a tracked change of the same kind is still open."""
+        para = self.paras.get(item.para_key)
+        if para is None:
+            return True
+        element = self.elements[para.key]
+        if isinstance(item, Format):
+            return any(run.find(f"{W}rPr/{W}rPrChange") is not None for run in para.runs[item.start:item.end])
+        if isinstance(item, Layout):
+            return element.find(f"{W}pPr/{W}pPrChange") is not None
+        if isinstance(item, NoteDelete):
+            return self._note_mark(item) is None or _climb(self._note_mark(item).getparent()) is not self._note_mark(item).getparent()
+        return False
+
+    def _unplaced_for(self, item, reason):
+        if isinstance(item, (Format, Layout, NoteInsert, NoteDelete)) or isinstance(item, Edit) and item.relink:
+            return unplaced_change(item)
+        para = self.paras.get(item.para_key)
+        if isinstance(item, ParaDelete):
+            return Unplaced(item.input, item.author, item.story, item.para_key, para.text if para else "", "deleted")
+        wording = apply_edits(para.text, [item]) if para else item.text
+        return Unplaced(item.input, item.author, item.story, item.para_key, wording, reason)
+
+    def screen(self):
+        placed, collisions, unplaced = [], [], list(self.plan.unplaced)
+        # A clause already struck out in the current version needs no second deletion.
+        done = lambda item: isinstance(item, ParaDelete) and self.paras[item.para_key].struck_out  # noqa: E731
+        for item in self.plan.placed:
+            if done(item):
+                continue
+            if isinstance(item, ParaInsert):
+                placed.append(item)
+                continue
+            if isinstance(item, (Format, Layout, NoteInsert, NoteDelete)):
+                blocked = self._blocked(item)
+            elif isinstance(item, ParaDelete):
+                para = self.paras[item.para_key]
+                blocked = any(para.in_revision) or bool(para.deleted)
+            else:
+                blocked = self._touches_revision(item.para_key, item.start, item.end)
+            if blocked:
+                unplaced.append(self._unplaced_for(item, "open tracked change"))
+            else:
+                placed.append(item)
+        for collision in self.plan.collisions:
+            if collision.members and isinstance(collision.members[0], ParaInsert):
+                collisions.append(collision)
+            elif self._touches_revision(collision.para_key, collision.start, collision.end):
+                unplaced.extend(self._unplaced_for(m, "open tracked change") for m in collision.members if not done(m))
+            else:
+                collisions.append(collision)
+        self.plan.placed, self.plan.collisions, self.plan.unplaced = placed, collisions, unplaced
+
+    # Text changes -----------------------------------------------------
+
+    def _make_run(self, text, source, settings=()):
+        run = etree.Element(W + "r")
+        properties = source.find(W + "rPr") if source is not None else None
+        if properties is None and settings:
+            properties = etree.Element(W + "rPr")
+        if properties is not None:
+            properties = deepcopy(properties)
+            for child in list(properties):
+                if child.tag in REVISIONS or child.tag == W + "rPrChange":
+                    properties.remove(child)
+            set_run(properties, settings)
+            run.append(properties)
+        for index, line in enumerate(text.split("\n")):
+            if index:
+                etree.SubElement(run, W + "br")
+            for position, piece in enumerate(line.split("\t")):
+                if position:
+                    etree.SubElement(run, W + "tab")
+                if piece:
+                    node = etree.SubElement(run, W + "t")
+                    node.text = piece
+                    node.set(XML_SPACE, "preserve")
+        return run
+
+    def _delete(self, runs, author, date):
+        wrappers = []
+        if runs:
+            runs = _Paragraph(next(runs[0].iterancestors(W + "p"))).with_fields(runs)
+        for run in runs:
+            for node in run.findall(W + "t"):
+                node.tag = W + "delText"
+            for node in run.findall(W + "instrText"):
+                node.tag = W + "delInstrText"
+            wrapper = self._revision("del", author, date)
+            run.addprevious(wrapper)
+            wrapper.append(run)
+            wrappers.append(wrapper)
+        return wrappers
+
+    def _source(self, para_key, start, end):
+        """The run new words look like: the first one they replace, or the one before them.
+
+        It comes from the current version as it was, so new words never take on
+        formatting or words that somebody else is only proposing.
+        """
+        runs = self.paras[para_key].runs
+        at = start if start != end else max(0, start - 1)
+        return runs[at] if at < len(runs) else None
+
+    def _insert(self, paragraph, x, text, author, date, source, *, after=None, settings=(), link=None, part=None, past_note=False):
+        wrapper = self._revision("ins", author, date)
+        wrapper.append(self._make_run(text, source, settings))
+        element = wrapper
+        if link is not None:
+            holder = self._link(part, link)
+            if holder is not None:
+                holder.append(wrapper)
+                element = holder
+        if after is not None:
+            (paragraph.out_of_link(after) if link is not None else after).addnext(element)
+        else:
+            paragraph.place_after_offset(x, [element], outside_link=link is not None, past_note=past_note)
+        return wrapper
+
+    def apply_edit(self, edit):
+        paragraph, after = _Paragraph(self.elements[edit.para_key]), None
+        if edit.start != edit.end:
+            wrappers = self._delete(paragraph.runs_between(edit.start, edit.end), edit.author, edit.date)
+            after = wrappers[-1] if wrappers else None
+        if edit.text:
+            wrapper = self._insert(paragraph, edit.start, edit.text, edit.author, edit.date, self._source(edit.para_key, edit.start, edit.end), after=after,
+                                   settings=edit.settings, link=edit.link, part=self.stories[edit.story].part, past_note=edit.past_note)
+            for offset, note in reversed(edit.notes):
+                self._note_within(wrapper, offset, note, edit)
+
+    def _note_within(self, wrapper, offset, note, edit):
+        """Put a footnote number inside words that were just written."""
+        position = 0
+        for node in [n for n in wrapper.iter() if n.tag == W + "t" or n.tag in {W + "tab", W + "br"}]:
+            length = len(node.text or "") if node.tag == W + "t" else 1
+            if position < offset < position + length:
+                _Paragraph._split_run(node.getparent(), node, offset - position)
+                break
+            position += length
+            if position == offset:
+                following = node.getnext()
+                if following is not None:
+                    _Paragraph._split_run(node.getparent(), following, 0)
+                break
+        run, mark = self._note_run(note)
+        (node.getparent().addnext(run) if offset else next(wrapper.iter(W + "r")).addprevious(run))
+        self.add_note(note, edit.author, mark)
+
+    def apply_format(self, item):
+        for run in _Paragraph(self.elements[item.para_key]).runs_between(item.start, item.end):
+            change_run(run, item.settings, self._revision("rPrChange", item.author, item.date))
+
+    def apply_layout(self, item):
+        change_paragraph(self.elements[item.para_key], item.settings, self._revision("pPrChange", item.author, item.date))
+
+    # Footnotes and endnotes ---------------------------------------------
+
+    def _note_mark(self, item):
+        """The reference to the note that ``item`` removes."""
+        kind, _, note_id = item.note_story.partition(":")
+        return next((n for n in self.elements[item.para_key].iter(W + f"{kind}Reference") if n.get(W + "id") == note_id), None)
+
+    def delete_notes(self, marks, author, date):
+        """Strike through note references. Each is moved to a run of its own first."""
+        for mark in marks:
+            run = mark.getparent()
+            if _climb(run) is not run:
+                continue
+            if any(c is not mark and c.tag != W + "rPr" for c in run):
+                _Paragraph._split_run(run, mark, 0)
+                run = run.getnext()
+                rest = [c for c in run if c.tag not in {*NOTES, W + "rPr"}]
+                if rest:
+                    _Paragraph._split_run(run, rest[0], 0)
+            wrapper = self._revision("del", author, date)
+            run.addprevious(wrapper)
+            wrapper.append(run)
+
+    def _notes_root(self, kind):
+        part = f"word/{kind}s.xml"
+        if part in self.trees or part in self.names:
+            return self._tree(part).getroot()
+        root = etree.Element(W + f"{kind}s", nsmap={"w": W_NS, "r": R_NS})
+        for note_id, name in (("-1", "separator"), ("0", "continuationSeparator")):
+            note = etree.SubElement(root, W + kind, {W + "type": name, W + "id": note_id})
+            etree.SubElement(etree.SubElement(etree.SubElement(note, W + "p"), W + "r"), W + name)
+        self.trees[part] = root.getroottree()
+        self.created.append((part, f"{R_NS}/{kind}s", f"{kind}s.xml", NOTE_CONTENT.format(kind)))
+        return root
+
+    def add_note(self, note, author, mark):
+        """Add ``note`` to this file for the reference ``mark``, which is already in place, and number it."""
+        root = self._notes_root(note.kind)
+        rows = {n.get(W + "id"): n for n in root.iter(W + note.kind)}
+        number = str(max(int(i) for i in rows) + 1 if rows else 1)
+        mark.set(W + "id", number)
+        element = etree.fromstring(note.xml, parser=PARSER)
+        element.set(W + "id", number)
+        self._plain(element)
+        self._import_links(element, dict(note.links), f"word/{note.kind}s.xml")
+        for style in list(element.iter(W + "pStyle", W + "rStyle")):
+            if not self._has_style(style.get(W + "val")):
+                style.getparent().remove(style)
+        for run in list(element.iter(W + "r")):
+            if run.find(W + f"{note.kind}Ref") is None:
+                wrapper = self._revision("ins", author)
+                run.addprevious(wrapper)
+                wrapper.append(run)
+        # Notes are kept in the order the text refers to them, as Word writes them.
+        previous = None
+        for other in self.trees["word/document.xml"].getroot().iter(W + f"{note.kind}Reference"):
+            if other is mark:
+                break
+            previous = rows.get(other.get(W + "id"), previous)
+        if previous is None:
+            previous = next((n for n in reversed(list(rows.values())) if n.get(W + "type")), None)
+        (previous.addnext(element) if previous is not None else root.insert(0, element))
+
+    def _note_run(self, note):
+        """(a run that refers to ``note``, the reference inside it)."""
+        run = etree.Element(W + "r")
+        properties = etree.SubElement(run, W + "rPr")
+        style = f"{note.kind.capitalize()}Reference"
+        if self._has_style(style):
+            etree.SubElement(properties, W + "rStyle").set(W + "val", style)
+        else:
+            etree.SubElement(properties, W + "vertAlign").set(W + "val", "superscript")
+        return run, etree.SubElement(run, W + f"{note.kind}Reference")
+
+    def apply_note(self, item):
+        run, mark = self._note_run(item.note)
+        wrapper = self._revision("ins", item.author, item.date)
+        wrapper.append(run)
+        _Paragraph(self.elements[item.para_key]).place_after_offset(item.offset, [wrapper], outside_link=True)
+        self.add_note(item.note, item.author, mark)
+
+    def _mark_paragraph(self, element, tag, author):
+        properties = element.find(W + "pPr")
+        if properties is None:
+            properties = etree.Element(W + "pPr")
+            element.insert(0, properties)
+        marks = properties.find(W + "rPr")
+        if marks is None:
+            marks = etree.Element(W + "rPr")
+            later = [c for c in properties if c.tag in {W + "sectPr", W + "pPrChange"}]
+            if later:
+                later[0].addprevious(marks)
+            else:
+                properties.append(marks)
+        # The schema wants these before every setting, an insertion before a deletion.
+        at = sum(1 for c in marks if c.tag == W + "ins") if tag == "del" else 0
+        marks.insert(at, self._revision(tag, author))
+
+    def apply_delete(self, item):
+        element = self.elements[item.para_key]
+        paragraph = _Paragraph(element)
+        self._delete_all(paragraph, len(self.paras[item.para_key].text), item.author, item.date)
+        self.delete_notes(list(element.iter(*NOTES)), item.author, item.date)
+        self._mark_paragraph(element, "del", item.author)
+
+    def _delete_all(self, paragraph, length, author, date):
+        """Strike out a whole clause, with its fields and symbols. Pictures, notes and comments have their own rules."""
+        runs = paragraph.runs_between(0, length)
+        partial = {id(r) for r in paragraph.fields()[1]}
+        kept = {W + name for name in ("commentReference", "drawing", "pict", "object")} | {*NOTES, MC + "AlternateContent"}
+        more = [r for r in paragraph.own_runs() if r not in runs and id(r) not in partial and _climb(r) is r
+                and any(c.tag != W + "rPr" for c in r) and not any(c.tag in kept for c in r)]
+        self._delete([r for r in paragraph.own_runs() if r in runs or r in more], author, date)
+
+    def apply_collision(self, collision):
+        para = self.paras[collision.para_key]
+        span_text = para.text[collision.start:collision.end]
+        rows = collision_versions(collision, para.text)
+        authors, versions = [r[0] for r in rows], [r[1] for r in rows]
+        inputs, sides = collision_owners(collision), collision_sides(collision)
+        element = self.elements[collision.para_key]
+        paragraph = _Paragraph(element)
+        # Made before anything is struck out.
+        wordings = [self._reworded(para, element, side) if version else None for side, version in zip(sides, versions)]
+        whole_clause = self._can_stand_apart(collision, element, versions)
+        self.owning = set(inputs)
+        placed, new = [], []
+        # Nobody wants the clause: no empty line or number should be left.
+        unwanted = all(isinstance(m, ParaDelete) for m in collision.members)
+        if whole_clause or unwanted:
+            self._delete_all(paragraph, len(para.text), collision_deleter(rows), collision.members[0].date)
+            if unwanted:
+                self.delete_notes(list(element.iter(*NOTES)), collision_deleter(rows), collision.members[0].date)
+            self._mark_paragraph(element, "del", collision_deleter(rows))
+        elif collision.start != collision.end:
+            placed = self._delete(paragraph.runs_between(collision.start, collision.end), collision_deleter(rows), collision.members[0].date)
+        for owner, author, version, wording in zip(inputs, authors, versions, wordings):
+            if not version:
+                continue
+            self.owning = {owner}
+            if whole_clause:
+                (new[-1] if new else element).addnext(wording)
+                new.append(self._as_inserted(wording, author))
+                self.replacements[element] = new[-1]
+                continue
+            wrapper = self._revision("ins", author)
+            wrapper.extend(self._words_only(_Paragraph(wording).runs_between(collision.start, collision.start + len(version))))
+            if placed:
+                placed[-1].addnext(wrapper)
+            else:
+                paragraph.place_after_offset(collision.start, [wrapper], outside_link=True)
+            placed.append(wrapper)
+        # In any other case a deleted paragraph's mark stays, so that the other person's wording has a paragraph to be in.
+        rest = para.text[collision.end:collision.end + 1]
+        # Two people's "60)" and "90)" share the bracket, so it isn't part of the clash. Quote it all the same.
+        whole = lambda t: t + rest if t and rest == ")" and t.count("(") > t.count(")") else t  # noqa: E731
+        lines = collision_note(authors, [whole(v) for v in versions], current_text=whole(span_text) if collision.against_current else None,
+                               deletion=collision.start != collision.end)
+        if collision.story != "body":
+            self._note_beside(lines, collision.story)
+            return
+        if not whole_clause and not para.in_table and None in versions and any(versions) and any(isinstance(m, ParaDelete) for m in collision.members):
+            lines[0] += " If you leave it out, delete the empty line too."
+        for author, earlier in self._movers(collision, para.text):
+            lines[0] += f" {author} moved this clause, so it is also in its new place{', with its earlier wording' if earlier else ''}. Keep only one of the two."
+        comment_id = self._signed_comment(lines)
+        start, end, reference = self._markers(comment_id)
+        if new:
+            new[0].insert(1, start)  # after its properties
+            new[0].extend([end, reference])
+        elif placed:
+            placed[0].addprevious(start)
+            placed[-1].addnext(end)
+            end.addnext(reference)
+        else:
+            paragraph.place_after_offset(collision.start, [start, end, reference])
+
+    def _movers(self, collision, text):
+        """(the people who took the clause out here and put the same one in elsewhere, whether its words have changed since)."""
+        items = [*self.plan.placed, *(m for c in self.plan.collisions for m in c.members)]
+        added = {(i, normalize(item.text)[0]) for item in items if isinstance(item, ParaInsert) for i in self.plan.made_by(item)}
+        return list(dict.fromkeys((m.author, bool(m.was)) for m in collision.members
+                                  if isinstance(m, ParaDelete) and (m.input, normalize(m.was or text)[0]) in added))
+
+    def _reworded(self, para, element, side):
+        """A copy of a paragraph with one person's changes made. Words that stay keep their formatting, and new ones have that person's."""
+        element = deepcopy(element)
+        paragraph = _Paragraph(element)
+        # Last first, as in ``run``.
+        for item in sorted(reversed([m for m in side if isinstance(m, Edit)]), key=lambda e: (-e.start, -e.end)):
+            look = lambda at: para.runs[at] if at is not None and at < len(para.runs) else para.runs[-1] if para.runs else None  # noqa: E731
+            runs = [self._make_run(text, look(at), settings) for text, at, settings in item.parts] if item.parts else \
+                [self._make_run(item.text, self._source(item.para_key, item.start, item.end), item.settings)] if item.text else []
+            old = paragraph.with_fields(paragraph.runs_between(item.start, item.end)) if item.start != item.end else []
+            if old:
+                for run in runs:
+                    old[0].addprevious(run)
+                for run in old:
+                    run.getparent().remove(run)
+            elif runs:
+                paragraph.place_after_offset(item.start, runs)
+        return element
+
+    def _words_only(self, runs):
+        """Runs that hold only words and their formatting: no pictures, notes or field codes.
+
+        Formatting that somebody else proposes here stays a change of theirs.
+        """
+        for run in runs:
+            for node in [c for c in run if c.tag not in {W + name for name in ("rPr", "t", "tab", "br", "cr", "noBreakHyphen", "softHyphen", "sym")}]:
+                run.remove(node)
+            for node in run.findall(f"{W}rPr/*"):
+                if node.tag in REVISIONS or node.tag == W + "rPrChange" and node.get(W + "id") not in self.owners:
+                    node.getparent().remove(node)
+        return runs
+
+    def _can_stand_apart(self, collision, element, versions):
+        """Can a clause that one person deleted and another edited be struck out whole, with the edited one added after it?
+
+        Then no empty, numbered paragraph is left whichever is chosen. Not where
+        a footnote or comment would go with the old clause, or where a
+        paragraph has to stay (table cells, a section's last paragraph).
+        """
+        deleted = [m for m in collision.members if isinstance(m, ParaDelete)]
+        kept = {W + "sectPr", W + "commentRangeStart", W + "commentReference", W + "drawing", W + "pict", W + "object", *NOTES}
+        following = element.getnext()
+        outside = element.getparent()
+        while etree.QName(outside).localname in {*BLOCK_WRAPPERS, "sdt"}:
+            outside = outside.getparent()
+        return bool(deleted) and any(versions) and outside.tag == W + "body" and following is not None and following.tag == W + "p" \
+            and not any(n.tag in kept for n in element.iter())
+
+    def _as_inserted(self, element, author):
+        """Mark a copied paragraph as new, with everything in it."""
+        self._plain(element, self.owners)
+        if element.find(W + "pPr") is None:
+            element.insert(0, etree.Element(W + "pPr"))
+        self._track_runs(element, author)
+        self._mark_paragraph(element, "ins", author)
+        for name in (f"{{{W14_NS}}}paraId", f"{{{W14_NS}}}textId"):
+            element.attrib.pop(name, None)  # these belong to the paragraph it was copied from
+        return element
+
+    def _track_runs(self, paragraph, author):
+        for run in list(paragraph.iter(W + "r")):
+            if run.getparent().tag in REVISIONS:
+                continue
+            wrapper = self._revision("ins", author)
+            run.addprevious(wrapper)
+            wrapper.append(run)
+
+    # Paragraph insertions --------------------------------------------
+
+    @staticmethod
+    def _without_relationships(element, kept=()):
+        """Links become plain text, except those in ``kept``, and anything else pointing into the copy's relationships is dropped."""
+        for link in list(element.iter(W + "hyperlink")):
+            if link not in kept and link.get(f"{{{R_NS}}}id"):
+                parent = link.getparent()
+                index = parent.index(link)
+                for child in reversed(list(link)):
+                    parent.insert(index, child)
+                parent.remove(link)
+        for node in [n for n in element.iter() if n not in kept and any(k.startswith(f"{{{R_NS}}}") for k in n.attrib)]:
+            target = next((a for a in node.iterancestors() if a.tag == W + "r"), node)
+            if target.getparent() is not None:
+                target.getparent().remove(target)
+        return element
+
+    def _import_links(self, element, links, part):
+        """Point a copied element's links at this file. Anything else that needs the copy's own parts is dropped."""
+        kept = [link for link in element.iter(W + "hyperlink") if links.get(link.get(f"{{{R_NS}}}id"))]
+        for link in kept:
+            link.set(f"{{{R_NS}}}id", self._relate(part, LINK_TYPE, links[link.get(f"{{{R_NS}}}id")], external=True))
+        return self._without_relationships(element, kept)
+
+    @staticmethod
+    def _plain(element, kept=()):
+        """A copied element with its own tracked changes accepted and its comments and bookmarks removed.
+
+        Changes of formatting with an id in ``kept`` stay.
+        """
+        for node in list(element.iter(*DELETIONS)):
+            if node.getparent() is not None:
+                node.getparent().remove(node)
+        for node in list(element.iter(W + "ins", W + "moveTo")):
+            parent = node.getparent()
+            if parent.tag in {W + "rPr", W + "trPr"}:
+                parent.remove(node)
+                continue
+            index = parent.index(node)
+            for child in reversed(list(node)):
+                parent.insert(index, child)
+            parent.remove(node)
+        drop = {W + "commentRangeStart", W + "commentRangeEnd", W + "bookmarkStart", W + "bookmarkEnd", W + "rPrChange", W + "pPrChange", W + "trPrChange", W + "tcPrChange", *MOVE_RANGES}
+        for node in [n for n in element.iter(*drop) if not (n.tag in {W + "rPrChange", W + "pPrChange"} and n.get(W + "id") in kept)]:
+            node.getparent().remove(node)
+        for run in list(element.iter(W + "r")):
+            if run.find(W + "commentReference") is not None:
+                run.getparent().remove(run)
+
+    def _clean_inserted(self, element, item):
+        """A copy's paragraph, row or table, ready to insert: its own revisions accepted, its links and footnotes brought along."""
+        self._plain(element)
+        self._import_links(element, dict(item.links), self.stories[item.story].part)
+        known = {(n.kind, n.id) for n in item.notes}
+        for mark in list(element.iter(*NOTES)):
+            if (etree.QName(mark).localname.removesuffix("Reference"), mark.get(W + "id")) not in known:
+                mark.getparent().getparent().remove(mark.getparent())
+        for paragraph in [element] if element.tag == W + "p" else list(element.iter(W + "p")):
+            numbering = paragraph.find(f"{W}pPr/{W}numPr/{W}numId")
+            if numbering is not None and not self._has_numbering(numbering.get(W + "val")):
+                properties = paragraph.find(W + "pPr")
+                properties.remove(properties.find(W + "numPr"))
+            self._track_runs(paragraph, item.author)
+            self._mark_paragraph(paragraph, "ins", item.author)
+        for row in [element] if element.tag == W + "tr" else list(element.iter(W + "tr")):
+            self._mark_row(row, "ins", item.author)
+        return element
+
+    def _mark_row(self, row, tag, author, date=None):
+        properties = row.find(W + "trPr")
+        if properties is None:
+            properties = etree.Element(W + "trPr")
+            before = [c for c in row if c.tag == W + "tblPrEx"]
+            (before[0].addnext(properties) if before else row.insert(0, properties))
+        properties.append(self._revision(tag, author, date))
+
+    def mark_deleted_rows(self):
+        """Mark a table row as deleted once every paragraph in it is."""
+        gone = [i for i in self.plan.placed if isinstance(i, ParaDelete) and i.row]
+        gone += [m for c in self.plan.collisions for m in c.members if isinstance(m, ParaDelete) and m.row]
+        by_element = {self.elements[i.para_key]: i for i in gone}
+        ours = set(self.elements.values())
+        for element, item in by_element.items():
+            rows = [r for r in element.iterancestors(W + "tr") if all(p in by_element for p in r.iter(W + "p") if p in ours)]
+            if rows and rows[-1].find(f"{W}trPr/{W}del") is None:
+                self.owning = {item.input}
+                self._mark_row(rows[-1], "del", item.author, item.date)
+
+    def _has_numbering(self, num_id):
+        if "word/numbering.xml" not in self.names:
+            return False
+        tree = self._tree("word/numbering.xml")
+        return num_id == "0" or bool(tree.xpath("//w:num[@w:numId=$n]", namespaces={"w": W_NS}, n=num_id))
+
+    def _insert_anchor(self, story, item):
+        """(the block of ``story`` the new content goes beside, "before" | "after")."""
+        paras = self.stories[story].paras
+        key = item.after_key or (paras[0].key if paras else None)
+        if key is None:
+            return None, "append"
+        element = self.elements[key]
+        if item.kind == "row":
+            while element.tag != W + "tr" or len(list(element.iterancestors(W + "tbl"))) != item.depth:
+                element = element.getparent()
+        else:
+            # Climb to a block at the right depth: out of the table the paragraph before is in, when the new one follows the table.
+            # The same goes for a content control that the new one is outside of.
+            while element.getparent().tag not in CONTAINERS or len(list(element.iterancestors(W + "tbl"))) > item.depth or wrappers(element) > item.wrapped:
+                element = element.getparent()
+        return element, "before" if item.before or item.after_key is None else "after"
+
+    def apply_inserts(self, story, items, *, collision=False):
+        inserted, last = [], {}
+        for item in items:
+            anchor, where = self._insert_anchor(story, item)  # one may be inside a content control and the next just after it
+            self.owning = self.plan.made_by(item)
+            element = self._clean_inserted(etree.fromstring(item.source_xml, parser=PARSER), item)
+            if where == "before":
+                anchor.addprevious(element)
+            elif where == "after":
+                last.get(anchor, self.replacements.get(anchor, anchor)).addnext(element)
+            else:
+                body = self.trees[self.stories[story].part].getroot().find(W + "body")
+                sect = body.find(W + "sectPr")
+                (sect.addprevious(element) if sect is not None else body.append(element))
+            last[anchor] = element
+            inserted.append(element)
+            notes = {(n.kind, n.id): n for n in item.notes}
+            for mark in list(element.iter(*NOTES)):
+                self.add_note(notes[etree.QName(mark).localname.removesuffix("Reference"), mark.get(W + "id")], item.author, mark)
+        if collision and inserted:
+            if len(last) > 1:
+                position = {node: at for at, node in enumerate(inserted[0].getroottree().iter())}
+                inserted.sort(key=position.get)
+            said = [i for i in items if i.text.strip()]
+            lines = collision_note([i.author for i in said], [i.text for i in said], added=True)
+            if story != "body":
+                self._note_beside(lines, story)
+                return
+            comment_id = self._signed_comment(lines)
+            start, end, reference = self._markers(comment_id)
+            # A comment on a row or table sits in its first cell.
+            first = inserted[0] if inserted[0].tag == W + "p" else next(inserted[0].iter(W + "p"))
+            last = inserted[-1] if inserted[-1].tag == W + "p" else first
+            first_content = next((c for c in first if c.tag != W + "pPr"), None)
+            (first_content.addprevious(start) if first_content is not None else first.append(start))
+            last.append(end)
+            last.append(reference)
+
+    # Comments ---------------------------------------------------------
+
+    def _existing_para_id(self, parent_key, para_key):
+        """The comment a reply belongs to. Two clauses may hold the same comment, so the one on the reply's own clause comes first."""
+        same = [c for c in self.view.comments if (c.author, normalize(c.text)[0]) == parent_key]
+        return next((c.para_id for c in sorted(same, key=lambda c: c.para_key != para_key)), None)
+
+    def add_comments(self, point_ops):
+        for item in sorted(self.plan.comments, key=lambda c: (c.input, c.ref.parent_id is not None, c.ref.id)):
+            element = self._without_relationships(etree.fromstring(item.ref.element, parser=PARSER))
+            parent = None
+            if item.ref.parent_id is not None:
+                parent = self.new_comment_ids.get((item.input, item.ref.parent_id), (None, None))[1] \
+                    or self._existing_para_id(item.parent_key, item.para_key)
+            comment_id, para_id = self._add_comment(element, parent_para_id=parent)
+            self.new_comment_ids[(item.input, item.ref.id)] = (comment_id, para_id)
+            start, end, reference = self._markers(comment_id)
+            if not item.para_key.startswith("body:"):
+                element, _ = self._beside(item.para_key.rpartition(":")[0])
+                if element is not None:
+                    element.extend([start, end, reference])
+                continue
+            point_ops.setdefault(item.para_key, []).append((item.end, 1, [end, reference]))
+            point_ops[item.para_key].append((item.start, 0, [start]))
+
+    def add_unplaced(self):
+        for item in self.plan.unplaced:
+            # A new footnote is named after its place in the copy, which is another footnote here.
+            self._note_beside(unplaced_note(item), item.story if item.para_key else "body", item.para_key)
+
+    # Driver -----------------------------------------------------------
+
+    def run(self):
+        self.screen()
+        # Formatting first: it goes by the text as it was, and splitting runs moves nothing.
+        for item in self.plan.placed:
+            self.owning = self.plan.made_by(item)
+            if isinstance(item, Format):
+                self.apply_format(item)
+            elif isinstance(item, Layout):
+                self.apply_layout(item)
+            elif isinstance(item, NoteDelete):
+                self.delete_notes([self._note_mark(item)], item.author, item.date)
+            elif isinstance(item, NoteInsert):
+                self.apply_note(item)
+        point_ops = {}
+        self.add_comments(point_ops)
+        self.add_unplaced()
+        for key, ops in point_ops.items():
+            paragraph = _Paragraph(self.elements[key])
+            for offset, _, elements in sorted(ops, key=lambda o: (-o[0], -o[1])):
+                paragraph.split_at(offset)
+                paragraph.place_after_offset(offset, elements)
+        text_ops = {}
+        for item in self.plan.placed:
+            if isinstance(item, (Edit, ParaDelete)):
+                text_ops.setdefault(item.para_key, []).append(item)
+        for collision in self.plan.collisions:
+            if not (collision.members and isinstance(collision.members[0], ParaInsert)):
+                text_ops.setdefault(collision.para_key, []).append(collision)
+        for key, ops in text_ops.items():
+            # Last first. Changes at one place go in backwards too: each lands before the one written just before it.
+            for op in sorted(reversed(ops), key=lambda o: (-(o.start if not isinstance(o, ParaDelete) else 0),
+                                                           -(o.end if not isinstance(o, ParaDelete) else 0))):
+                self.owning = self.plan.made_by(op) if not isinstance(op, Collision) else set()
+                if isinstance(op, Collision):
+                    self.apply_collision(op)
+                elif isinstance(op, ParaDelete):
+                    self.apply_delete(op)
+                else:
+                    self.apply_edit(op)
+        inserts = {}
+        for item in self.plan.placed:
+            if isinstance(item, ParaInsert):
+                inserts.setdefault((item.story, item.after_key, item.kind == "row", item.before, item.depth), []).append(item)
+        for (story, *_), items in inserts.items():
+            self.apply_inserts(story, items)
+        for collision in self.plan.collisions:
+            if collision.members and isinstance(collision.members[0], ParaInsert):
+                self.apply_inserts(collision.story, collision.members, collision=True)
+        self.mark_deleted_rows()
+        self.copy_to_fallbacks()
+        self.renumber_split_changes()
+        return self.save()
+
+    def copy_to_fallbacks(self):
+        """Word keeps a second copy of each text box for old programs. Keep the two the same."""
+        changed = {getattr(i, "story", "") for i in [*self.plan.placed, *self.plan.collisions]}
+        for story in sorted(s for s in changed if s.startswith("box:") and self.stories[s].paras):
+            content = next(self.elements[self.stories[story].paras[0].key].iterancestors(W + "txbxContent"))
+            choice = next((a for a in content.iterancestors() if a.tag == MC + "Choice"), None)
+            fallback = choice.getparent().find(MC + "Fallback") if choice is not None else None
+            if fallback is None:
+                continue
+            position = list(choice.iter(W + "txbxContent")).index(content)
+            twins = list(fallback.iter(W + "txbxContent"))
+            if position < len(twins):
+                twins[position][:] = [deepcopy(c) for c in content]
+
+    def renumber_split_changes(self):
+        """Splitting a run copies its formatting change. Give each copy its own number."""
+        seen = set()
+        for tree in self.trees.values():
+            for node in tree.getroot().iter(W + "rPrChange", W + "pPrChange"):
+                number = node.get(W + "id")
+                if number in seen and number in self.owners:
+                    self.owners[str(self.next_revision)] = self.owners[number]
+                    node.set(W + "id", str(self.next_revision))
+                    self.next_revision += 1
+                seen.add(number)
+
+    def save(self):
+        self.plan.owners = {key: sorted(value) for key, value in self.owners.items()}
+        changed = {part: etree.tostring(tree, xml_declaration=True, encoding="UTF-8", standalone=True)
+                   for part, tree in self.trees.items()}
+        used_comments = len(self.comments.getroot()) > 0
+        unused = {"word/comments.xml", "word/commentsExtended.xml"} if not used_comments else \
+            {"word/commentsExtended.xml"} if not self._uses_para_ids() else set()
+        new_parts = [row for row in self.created if row[0] not in unused]
+        for part in unused - set(self.names):
+            changed.pop(part, None)
+        for _, kind, target, _ in new_parts:
+            self._relate("word/document.xml", kind, target)
+        fresh = [row[0] for row in new_parts]
+        for path, root in self.relationships.values():
+            if len(root):
+                changed[path] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+                fresh += [path] if path not in self.names else []
+        if new_parts:
+            changed["[Content_Types].xml"] = self._with_content_types(new_parts)
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as target:
+            for info in self.archive.infolist():
+                data = changed.pop(info.filename, None)
+                target.writestr(info, data if data is not None else self.archive.read(info))
+            for part in fresh:
+                if part in changed:
+                    info = zipfile.ZipInfo(part, date_time=NEW_PART_DATE)
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    target.writestr(info, changed.pop(part))
+        return out.getvalue()
+
+    def _with_content_types(self, new_parts):
+        root = etree.fromstring(self.archive.read("[Content_Types].xml"), parser=PARSER)
+        namespace = root.nsmap[None]
+        existing = {node.get("PartName") for node in root}
+        for part, _, _, content in new_parts:
+            if "/" + part not in existing:
+                etree.SubElement(root, f"{{{namespace}}}Override", {"PartName": "/" + part, "ContentType": content})
+        return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def write(current_raw: bytes, plan, *, when: str, signed: str = SIGNED) -> bytes:
+    """Write ``plan`` into ``current_raw``. Changes that touch existing tracked changes move to ``plan.unplaced``."""
+    return _Writer(current_raw, plan, when, signed).run()

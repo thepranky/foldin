@@ -1,0 +1,17 @@
+.DS_Store
+.env
+.env.*
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+# Word files are never part of this repository: tests and the benchmark make their own.
+*.docx
+*.docm
+*.doc
+*.pdf
+work/

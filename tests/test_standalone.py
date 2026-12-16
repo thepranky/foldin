@@ -1,0 +1,82 @@
+"""What somebody using Foldin outside its first home needs: their own name on the notes, and a way to answer its question."""
+
+import contextlib
+import io
+import json
+import tempfile
+from pathlib import Path
+from unittest import TestCase
+
+from foldin import MergeInput, combine
+from foldin.cli import main
+from foldin.reading import read_docx
+from tests.fixtures import P, docx
+from tests.test_engine import clauses
+
+WHEN = "2026-12-01T09:00:00Z"
+BASE = docx(P("Payment is due within 30 days."), P("The Buyer shall pay."))
+ANNE = docx(P("Payment is due within 60 days."), P("The Buyer shall pay."))
+BEN = docx(P("Payment is due within 45 days."), P("The Buyer shall pay."))
+
+
+def merged(current=BASE, copies=(("Anne", ANNE), ("Ben", BEN)), **kwargs):
+    return combine(("v1", current), [MergeInput(f"{name}.docx", raw, name, "v1") for name, raw in copies], {"v1": current}, when=WHEN, **kwargs)
+
+
+def signatures(raw):
+    return [c.author for c in read_docx(raw).comments]
+
+
+class SignedTests(TestCase):
+    def test_notes_are_signed_foldin_unless_told_otherwise(self):
+        self.assertEqual(signatures(merged().docx), ["Foldin"])
+        self.assertEqual(signatures(merged(signed="Acme Legal").docx), ["Acme Legal"])
+
+    def test_a_clash_note_is_recognised_next_time_by_the_same_name(self):
+        for name in ("Foldin", "Acme Legal"):
+            first = merged(signed=name).docx
+            again = merged(copies=(("Cara", first),), signed=name)
+            self.assertEqual((signatures(again.docx), len(again.report["collisions"]), again.report["unplaced"]), ([name], 1, []))
+
+
+class CommandLineTests(TestCase):
+    """A copy halfway between two versions: the command line asks, and can be answered."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.save("v2.docx", *clauses())
+        self.save("v3.docx", *clauses(), P("Neither party may assign this agreement without the written consent of the other party."))
+        self.save("copy.docx", *clauses(), P("Neither party may assign this agreement."))
+
+    def save(self, name, *blocks):
+        (self.root / name).write_bytes(docx(*blocks))
+
+    def run_it(self, *more):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["merge", str(self.root / "v3.docx"), f"{self.root / 'copy.docx'}:Anne", "--version", str(self.root / "v2.docx"),
+                         "--out", str(self.root / "out.docx"), "--when", WHEN, *more])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_it_asks_which_version_and_takes_the_answer(self):
+        code, _, err = self.run_it()
+        self.assertEqual((code, json.loads(err)["error"]), (2, "ambiguous_base"))
+        self.assertFalse((self.root / "out.docx").exists())
+        code, out, _ = self.run_it("--base", "copy.docx=v2.docx")
+        self.assertNotEqual(code, 2)
+        self.assertEqual(json.loads(out)["inputs"][0]["base_version_id"], "v2.docx")
+
+    def test_an_answer_about_an_unknown_file_is_refused(self):
+        for answer in ("other.docx=v2.docx", "copy.docx=v9.docx", "copy.docx"):
+            code, _, err = self.run_it("--base", answer)
+            self.assertEqual((code, json.loads(err)["error"]), (2, "invalid"), answer)
+
+    def test_the_name_on_the_notes_can_be_set(self):
+        for name, raw in (("base.docx", BASE), ("anne.docx", ANNE), ("ben.docx", BEN)):
+            (self.root / name).write_bytes(raw)
+        out = self.root / "named.docx"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = main(["merge", *(str(self.root / f"{name}.docx") for name in ("base", "anne", "ben")), "--out", str(out), "--signed", "Acme Legal"])
+        self.assertEqual((code, signatures(out.read_bytes())), (1, ["Acme Legal"]))
