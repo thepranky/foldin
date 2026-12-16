@@ -18,6 +18,7 @@ from foldin.changes import (
     ParaDelete,
     ParaInsert,
     Unplaced,
+    _reads,
     collision_sides,
     collision_versions,
     joined_names,
@@ -110,7 +111,7 @@ def _moved_to(changes, para):
     """Where a copy puts a clause it took out of ``para``: the new clause that says the same, or nearly, and isn't beside the old place."""
     plain = normalize(para.text)[0]
     rows = [i for i in changes if isinstance(i, ParaInsert) and i.kind == "para" and i.story == para.story]
-    if plain and (same := next((i for i in rows if len(i.text) < 2 * len(para.text) + 9 and normalize(i.text)[0] == plain), None)):
+    if plain and (same := next((i for i in rows if len(i.text) < 2 * len(para.text) + 9 and _reads(i.text)[0] == plain), None)):
         return same
     found = nearest(para.text, [(i.text, i) for i in rows if para_index(i.after_key) not in {para.index, para.index - 1}])
     return found[1] if found else None

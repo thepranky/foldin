@@ -964,13 +964,20 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
         # Struck out and written again beside it, or a row: the old one is the next that says the same.
         known_at = {s.copy.index: s.base.index for s in steps if s.action == "pair"}
         known_at.update({para_index(key): para_index(old) for key, old in struck_at.items() if key.startswith(f"{copy_name}:") and old.startswith(f"{name}:")})
-        for text, at in left if any(text for text, _ in left) else ():
-            same = [p for p in base_story.paras if text and normalize(p.text)[0] == text and p.key not in struck_at.values()]
-            after = max((old for new, old in known_at.items() if new < at), default=-1)
-            para = next((p for p in same if p.index > after), same[-1] if same else None)
-            if para is not None:
+        free, used = {}, set(struck_at.values())
+        for para in base_story.paras if any(text for text, _ in left) else ():
+            if para.key not in used:
+                free.setdefault(normalize(para.text)[0], []).append(para)
+        after, earlier = -1, sorted(known_at.items(), reverse=True)
+        for text, at in left:  # in document order
+            while earlier and earlier[-1][0] < at:
+                after = max(after, earlier.pop()[1])
+            same = free.get(text) if text else None
+            if same:
+                para = next((p for p in same if p.index > after), same[-1])
+                same.remove(para)
                 struck_at[copy_story.paras[at].key] = para.key
-                known_at[at] = para.index
+                after = max(after, para.index)
 
         def placed(step):
             """The copy shows which side of a struck-out clause a new one is on."""

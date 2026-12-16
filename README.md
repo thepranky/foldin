@@ -104,6 +104,7 @@ The same people wrote Foldin and the benchmark, and the agreements are generated
 - A style or list that the current version doesn't have is reported, not added.
 - A clause moved with Track Changes goes in as a deletion and an insertion. If people move it to different places, it is in each of them, with a comment.
 - A new clause that the current version already has in a different place is offered again, as a tracked insertion.
+- If a copy and the current version both moved clauses, a new clause beside one of them may land on its other side.
 - In a clash, each wording goes in without its own links or footnotes. Those are reported.
 - A comment on a new clause sits at the end of the clause before it.
 - A new clause placed first in the second of two adjacent content controls goes to the end of the first.

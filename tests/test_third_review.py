@@ -218,10 +218,31 @@ class Again(TestCase):
         anne = page(A, struck(L), Y, Z, added(L), MORE)
         result = merge(page(*self.BASE), ("Anne", anne), current=page(A, Y, Z, L, MORE))
         self.assertEqual((result.report["inputs"][0]["status"], notes(result.docx)), ("clean", []))
-        # The clause was edited after it was moved. The old copy must not bring the old wording back.
+        # The clause was edited after it was moved. The old copy must not bring the old wording back unseen.
         now = [A, Y, Z, L.replace("30", "45"), MORE]
         result = merge(page(*self.BASE), ("Anne", anne), current=page(*now))
-        self.assertEqual((accepted(result), result.report["unplaced"]), (now, []))
+        self.assertEqual((accepted(result), [(u["reason"], u["snippet"]) for u in result.report["unplaced"]]), (now, [("Move change by Anne", L)]))
+
+    def test_a_moved_clause_is_not_lost_to_one_like_it(self):
+        buyer = "The Buyer shall keep the Goods insured against fire and theft until title passes."
+        seller = "The Seller shall keep the Goods insured against fire and theft until delivery."
+        base = page(A, buyer, seller, Y, Z, MORE)
+        result = merge(base, ("Anne", page(A, buyer, Y, Z, seller, MORE)), current=page(A, Y, Z, buyer, MORE))
+        self.assertEqual((accepted(result).count(seller), result.report["unplaced"]), (1, []))
+        # Anne only took one out, and never touched the one that moved.
+        result = merge(base, ("Anne", page(A, buyer, Y, Z, MORE)), current=page(A, Y, Z, buyer, MORE))
+        self.assertEqual(result.report["unplaced"], [])
+        # The one like it is new in the current version. It may be the moved one reworded, so a person has to look.
+        result = merge(page(A, seller, Y, Z, MORE), ("Anne", page(A, Y, Z, seller, MORE)), current=page(A, Y, Z, buyer, MORE))
+        self.assertTrue(seller in accepted(result) or [u["snippet"] for u in result.report["unplaced"]] == [seller])
+        self.assertNotEqual((result.report["inputs"][0]["status"], seller in accepted(result)), ("clean", False))
+
+    def test_a_moved_row_is_not_lost_to_one_like_it(self):
+        rows = [("Goods delivered to the main warehouse", "100 pounds each month"), ("Support given by telephone in hours", "200 pounds each month"),
+                ("Spares kept ready at the depot", "300 pounds each month")]
+        new_row = ("Goods delivered to the second warehouse", "900 pounds each month")
+        result = merge(page(A, table(*rows), Z), ("Anne", page(A, table(rows[1], rows[2], rows[0]), Z)), current=page(A, table(rows[1], rows[2], new_row), Z))
+        self.assertTrue(rows[0][0] in accepted(result) or any(rows[0][0] in u["snippet"] for u in result.report["unplaced"]))
 
     def test_neighbours_the_current_version_already_swapped(self):
         for now, theirs in (([A, Y, L, Z], [A, Y, L, Z]), ([A, Y, L, Z], [A, Y, N, L, Z]), ([A, Y, L, Z], [A, N, Y, L, Z])):
