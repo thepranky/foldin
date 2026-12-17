@@ -125,7 +125,7 @@ def collision_note(authors, versions, *, current_text=None, added=False, deletio
 
 
 # Changes that aren't words: the note names the kind of change, since quoting the text alone would look like nothing changed.
-KINDS = ("Formatting", "Paragraph layout", "Numbering", "Image", "Link", "Field", "Equation", "Page setup", "Table layout", "Style", "Paragraph join", "Move", "Other")
+KINDS = ("Formatting", "Paragraph layout", "Numbering", "Image", "Link", "Field", "Equation", "Page setup", "Table layout", "Style", "Paragraph join", "Move", "Comment anchor", "Other")
 
 
 def unplaced_note(unplaced):
@@ -1187,7 +1187,7 @@ class _Writer:
 
     def add_comments(self, point_ops):
         for item in sorted(self.plan.comments, key=lambda c: (c.input, c.ref.parent_id is not None, c.ref.id)):
-            element = self._without_relationships(etree.fromstring(item.ref.element, parser=PARSER))
+            element = self._import_links(etree.fromstring(item.ref.element, parser=PARSER), item.ref.links, "word/comments.xml")
             parent = None
             if item.ref.parent_id is not None:
                 parent = self.new_comment_ids.get((item.input, item.ref.parent_id), (None, None))[1] \

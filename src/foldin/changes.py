@@ -14,7 +14,7 @@ from bisect import bisect_left
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from difflib import SequenceMatcher
+from difflib import Match, SequenceMatcher
 from functools import lru_cache
 
 from lxml import etree
@@ -369,8 +369,49 @@ def tokens(text):
     return TOKEN.findall(text)
 
 
+class _TokenMatcher(SequenceMatcher):
+    """SequenceMatcher without junk, with one character per token for exact substring search."""
+
+    def find_longest_match(self, alo=0, ahi=None, blo=0, bhi=None):
+        a, b = self.a, self.b
+        if ahi is None:
+            ahi = len(a)
+        if bhi is None:
+            bhi = len(b)
+        best = Match(alo, blo, 0)
+        absent = set()
+        i = alo
+        # Visit starts in order. Only a strictly longer match can win, and
+        # find gives the earliest such start in b. Retry the same i after
+        # extending: a later occurrence in b may be longer still.
+        while i + best.size < ahi and best.size < bhi - blo:
+            prefix = a[i:i + best.size + 1]
+            j = -1 if prefix in absent else b.find(prefix, blo, bhi)
+            if j == -1:
+                if len(prefix) <= 32:  # cache short misses only, keeping space linear
+                    absent.add(prefix)
+                i += 1
+                continue
+            size = len(prefix)
+            while i + size < ahi and j + size < bhi and a[i + size] == b[j + size]:
+                size += 1
+            best = Match(i, j, size)
+        return best
+
+
+def _token_matcher(a, b):
+    # Reserve one character for tokens absent from b. For short sequences
+    # avoid building the alphabet, and fall back if it would not fit.
+    if min(len(a), len(b)) < 64 or len(b) > 0x10FFFF:
+        return SequenceMatcher(None, a, b, autojunk=False)
+    alphabet = {token: chr(i) for i, token in enumerate(dict.fromkeys(b), 1)}
+    left = "".join(alphabet.get(token, "\0") for token in a)
+    right = "".join(map(alphabet.__getitem__, b))
+    return _TokenMatcher(None, left, right, autojunk=False)
+
+
 def similarity(a, b):
-    return SequenceMatcher(None, tokens(a), tokens(b), autojunk=False).ratio()
+    return _token_matcher(tokens(a), tokens(b)).ratio()
 
 
 # A clause taken out in one place and put in elsewhere is a move when the two are at least this much alike.
@@ -495,16 +536,16 @@ def _by_sentence(ta, tb):
     """
     sa, sb = _sentences(ta), _sentences(tb)
     if len(sa) < 3 or len(sb) < 3:
-        return SequenceMatcher(None, ta, tb, autojunk=False).get_opcodes()
+        return _token_matcher(ta, tb).get_opcodes()
     whole_a = ["".join(ta[s:e]) for s, e in zip(sa, sa[1:])]  # exactly: a space more is a change
     whole_b = ["".join(tb[s:e]) for s, e in zip(sb, sb[1:])]  # exactly: a space more is a change
     out = []
-    for tag, i1, i2, j1, j2 in SequenceMatcher(None, whole_a, whole_b, autojunk=False).get_opcodes():
+    for tag, i1, i2, j1, j2 in _token_matcher(whole_a, whole_b).get_opcodes():
         a1, a2, b1, b2 = sa[i1], sa[i2], sb[j1], sb[j2]
         if tag == "equal":
             out.append(("equal", a1, a2, b1, b2))
             continue
-        out += [(t, x1 + a1, x2 + a1, y1 + b1, y2 + b1) for t, x1, x2, y1, y2 in SequenceMatcher(None, ta[a1:a2], tb[b1:b2], autojunk=False).get_opcodes()]
+        out += [(t, x1 + a1, x2 + a1, y1 + b1, y2 + b1) for t, x1, x2, y1, y2 in _token_matcher(ta[a1:a2], tb[b1:b2]).get_opcodes()]
     joined = []
     for tag, a1, a2, b1, b2 in out:
         if a1 == a2 and b1 == b2:
@@ -557,7 +598,7 @@ def _unrelated(a, b):
     words_a, words_b = [w.lower() for w in WORD.findall(a)], [w.lower() for w in WORD.findall(b)]
     if min(len(words_a), len(words_b)) < SENTENCE_WORDS:
         return False
-    return SequenceMatcher(None, words_a, words_b, autojunk=False).ratio() < UNRELATED_SIMILARITY
+    return _token_matcher(words_a, words_b).ratio() < UNRELATED_SIMILARITY
 
 
 def _all_new(para):
@@ -1192,7 +1233,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
     both = [(a, b) for a, b in stories if a is not None and b is not None]
     for name, key, change, wording in document_changes(base, copy, base_package, copy_package, both):
         report(name, key, change, wording)
-    comments, removed_comments, resolved = _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed)
+    comments, removed_comments, resolved = _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed, report)
     return ChangeSet(input=input, edits=edits, comments=comments, unsupported=unsupported, others=others,
                      ignored={"automatic_updates": automatic, "comments_removed": removed_comments, "comments_resolved": resolved, "spacing": spacing})
 
@@ -1268,43 +1309,70 @@ def _marks_a_clash(comment, para):
     return inserted or deleted
 
 
+def _same_anchor(old, new, pairing):
+    """Map both ends back through edits so changes to the commented words aren't moves."""
+    if pairing is None:
+        return old.para_key is None and new.para_key is None
+    if old.para_key != pairing.base.key:
+        return False
+    start = pairing.base_position(new.start)
+    end = pairing.base_position(new.end, end=True)
+    text = pairing.base.text
+    return not (text[min(start, old.start):max(start, old.start)].strip() or text[min(end, old.end):max(end, old.end)].strip())
+
+
 def _existing_comments(base, copy, pairings):
-    """Ids of the copy's comments that were already in the base, and how many of those were resolved since.
+    """Match existing comments, counting resolutions and identifying moved anchors.
 
     People write "Agreed." many times, so each base comment accounts for one
-    comment in the copy: one on the same paragraph if there is one, else any.
+    comment in the copy. Prefer the same range, then the same paragraph, then any.
     """
     left = {}
     for comment in base.comments:
         left.setdefault(_comment_key(comment, None), []).append(comment)
-    found, resolved = set(), 0
-    for same_place in (True, False):
+    found, moved, resolved = set(), {}, 0
+    for scope in ("range", "paragraph", "any"):
         for comment in copy.comments:
             rows = left.get(_comment_key(comment, None), [])
             if comment.id in found:
                 continue
             pairing = pairings.get(comment.para_key)
             key = pairing.base.key if pairing is not None else None
-            match = next((c for c in rows if not same_place or c.para_key == key), None)
+            if scope == "range":
+                match = next((c for c in rows if _same_anchor(c, comment, pairing)), None)
+            else:
+                match = next((c for c in rows if scope == "any" or c.para_key == key), None)
             if match is not None:
                 rows.remove(match)
                 found.add(comment.id)
                 resolved += comment.done and not match.done
-    return found, resolved
+                if scope != "range":
+                    moved[comment.id] = match
+    return found, moved, resolved
 
 
-def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed):
+def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed, report):
     """(new comments and replies, how many were removed, how many were resolved).
 
     Our own notes on clashes are left out: each merge writes its own.
     """
     base_paras = {p.key: p for story in base.stories.values() for p in story.paras}
     copy_paras = {p.key: p for story in copy.stories.values() for p in story.paras}
-    existing, resolved = _existing_comments(base, copy, pairings)
+    existing, moved, resolved = _existing_comments(base, copy, pairings)
     by_id = {c.id: c for c in copy.comments}
     out = []
     for comment in copy.comments:
         if comment.id in existing:
+            # Word cannot track a change of anchor. Keep the original thread
+            # intact and show the requested destination in the review note.
+            if comment.id in moved and not ours(comment, signed):
+                old = base_paras.get(moved[comment.id].para_key)
+                new = copy_paras.get(comment.para_key)
+                detail = "anchor removed"
+                if new:
+                    target = new.text[comment.start:comment.end]
+                    detail = f'moved to "{target}" in paragraph {new.index + 1} at offset {comment.start}'
+                report(old.story if old else "body", old.key if old else None, "Comment anchor change", comment.text, detail)
             continue
         if ours(comment, signed) and _marks_a_clash(comment, copy_paras.get(comment.para_key)):
             continue

@@ -20,15 +20,16 @@ RUN_ORDER = ("rStyle rFonts b bCs i iCs caps smallCaps strike dstrike outline sh
 PARAGRAPH_ORDER = ("pStyle keepNext keepLines pageBreakBefore framePr widowControl numPr suppressLineNumbers pBdr shd tabs suppressAutoHyphens kinsoku "
                    "wordWrap overflowPunct topLinePunct autoSpaceDE autoSpaceDN bidi adjustRightInd snapToGrid spacing ind contextualSpacing mirrorIndents "
                    "suppressOverlap jc textDirection textAlignment textboxTightWrap outlineLvl divId cnfStyle rPr sectPr pPrChange").split()
-TOGGLES = {"b": "bold", "i": "italic", "caps": "all capitals", "smallCaps": "small capitals", "strike": "strikethrough", "dstrike": "double strikethrough",
+TOGGLES = {"b": "bold", "bCs": "bold", "i": "italic", "iCs": "italic", "caps": "all capitals", "smallCaps": "small capitals", "strike": "strikethrough", "dstrike": "double strikethrough",
            "vanish": "hidden text", "outline": "outline", "shadow": "shadow", "emboss": "emboss", "imprint": "engrave"}
-VALUES = {"u": "val", "rStyle": "val", "rFonts": "ascii", "sz": "val", "color": "val", "highlight": "val", "vertAlign": "val", "shd": "fill", "spacing": "val",
+# Each script's font can change without replacing the others in the same w:rFonts.
+FONTS = {"rFonts/" + attr: attr for attr in ("ascii", "asciiTheme", "hAnsi", "hAnsiTheme", "eastAsia", "eastAsiaTheme", "cs", "cstheme", "csTheme")}
+VALUES = {"u": "val", "rStyle": "val", **FONTS, "sz": "val", "szCs": "val", "color": "val", "highlight": "val", "vertAlign": "val", "shd": "fill", "spacing": "val",
           "position": "val", "em": "val", "effect": "val", "bdr": "val"}
-NAMES = {"u": "underline", "rStyle": "character style", "rFonts": "font", "sz": "font size", "color": "colour", "highlight": "highlight", "vertAlign": "raised or lowered text",
+NAMES = {"u": "underline", "rStyle": "character style", **dict.fromkeys(FONTS, "font"), "sz": "font size", "szCs": "font size", "color": "colour", "highlight": "highlight", "vertAlign": "raised or lowered text",
          "shd": "shading", "spacing": "letter spacing", "position": "text position", "em": "emphasis mark", "effect": "text effect", "bdr": "border"}
 # What Word does when a setting is missing.
 PLAIN = {"u": "none", "color": "auto", "highlight": "none", "vertAlign": "baseline", "shd": "auto", "spacing": "0", "position": "0", "em": "none", "effect": "none", "bdr": "none"}
-COMPLEX = {"b": "bCs", "i": "iCs", "sz": "szCs"}  # Word writes these twins for complex scripts beside the ordinary setting
 OFF = {"0", "false", "off", "none"}
 # Hiding words is never carried: the change would be as hard to see as the words.
 NOT_CARRIED = {"vanish"}
@@ -45,12 +46,12 @@ class Setting:
 
 def value(properties, name):
     """A run setting as one comparable value; "" when it isn't set."""
-    node = properties.find(W + name) if properties is not None else None
+    node = properties.find(W + ("rFonts" if name in FONTS else name)) if properties is not None else None
     if node is None:
         return ""
     if name in TOGGLES:
         return "0" if node.get(W + "val", "1") in OFF else "1"
-    found = node.get(W + VALUES[name]) or (node.get(W + "asciiTheme") if name == "rFonts" else None) or ""
+    found = node.get(W + VALUES[name]) or ""
     return "" if found == PLAIN.get(name) else found
 
 
@@ -71,8 +72,15 @@ def settings_between(old, new, run):
     for name in (*TOGGLES, *VALUES):
         if old.get(name, "") == new.get(name, ""):
             continue
-        nodes = [properties.find(W + n) for n in (name, COMPLEX.get(name, name))[:1 + (name in COMPLEX)]] if properties is not None else []
-        out.append(Setting(name, old.get(name, ""), new.get(name, ""), tuple(etree.tostring(n, with_tail=False) for n in nodes if n is not None)))
+        node = properties.find(W + name) if properties is not None and name not in FONTS else None
+        xml = (etree.tostring(node, with_tail=False),) if node is not None else ()
+        # Word can write an explicit off twin which look() treats as absent.
+        # Keep it alongside ordinary bold/italic unless it has its own change.
+        if name in ("b", "i") and name + "Cs" not in old and name + "Cs" not in new and properties is not None:
+            twin = properties.find(W + name + "Cs")
+            if twin is not None:
+                xml += (etree.tostring(twin, with_tail=False),)
+        out.append(Setting(name, old.get(name, ""), new.get(name, ""), xml))
     return tuple(out)
 
 
@@ -96,11 +104,15 @@ def _sort(properties, order):
 def set_run(properties, settings):
     """Apply ``settings`` to a w:rPr."""
     for s in settings:
-        for name in (s.name, COMPLEX.get(s.name)):
-            for node in properties.findall(W + name) if name else ():
-                properties.remove(node)
+        if s.name in FONTS:
+            _set_attribute(properties, "rFonts", FONTS[s.name], s.new)
+            continue
+        for node in properties.findall(W + s.name):
+            properties.remove(node)
         for xml in s.xml:
-            properties.append(etree.fromstring(xml))
+            node = etree.fromstring(xml)
+            if properties.find(node.tag) is None:
+                properties.append(node)
     _sort(properties, RUN_ORDER)
 
 

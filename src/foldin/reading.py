@@ -158,6 +158,7 @@ class CommentRef:
     para_id: str | None
     element: bytes
     done: bool = False
+    links: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -409,6 +410,9 @@ def _comments(archive):
                 done.add(row.get(W15 + "paraId"))
             if row.get(W15 + "paraIdParent"):
                 parents[row.get(W15 + "paraId")] = row.get(W15 + "paraIdParent")
+    rels = "word/_rels/comments.xml.rels"
+    links = {rel.get("Id"): rel.get("Target") for rel in _parse(archive, rels)
+             if rel.get("Id") and rel.get("TargetMode") == "External" and rel.get("Type", "").endswith("/hyperlink")} if rels in names else {}
     rows, root = {}, _parse(archive, "word/comments.xml")
     _check_ids(root)
     for comment in root.iter(W + "comment"):
@@ -418,7 +422,7 @@ def _comments(archive):
         rows[int(comment.get(W + "id"))] = CommentRef(
             id=int(comment.get(W + "id")), author=comment.get(W + "author", ""), initials=comment.get(W + "initials", ""),
             date=comment.get(W + "date"), text=text, para_key=None, start=0, end=0, parent_id=None, para_id=para_id,
-            element=etree.tostring(comment), done=para_id in done)
+            element=etree.tostring(comment), done=para_id in done, links=links)
     by_para = {row.para_id: row.id for row in rows.values() if row.para_id}
     for row in rows.values():
         parent = parents.get(row.para_id)
