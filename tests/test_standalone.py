@@ -87,6 +87,18 @@ class CommandLineTests(TestCase):
         (row,) = json.loads(out.getvalue())["changes"]
         self.assertIn('"DeliveryTitle"', row.get("detail", ""))
 
+    def test_changes_say_which_new_words_a_comment_is_on(self):
+        from tests.fixtures import C, Comment, P, docx
+
+        (self.root / "terms.docx").write_bytes(docx(P("The seller shall provide accounts on request.")))
+        (self.root / "lee.docx").write_bytes(docx(P("The seller shall provide certified ", C(1, "annual"), " accounts on request."),
+                                                  comments=[Comment(1, "Lee", "Confirm frequency.")]))
+        out = io.StringIO()
+        with contextlib.chdir(self.root), contextlib.redirect_stdout(out):
+            main(["changes", "terms.docx", "lee.docx"])
+        (row,) = [r for r in json.loads(out.getvalue())["changes"] if r["kind"] == "comment"]
+        self.assertEqual(row["on"], "annual")
+
     def test_an_answer_about_an_unknown_file_is_refused(self):
         for answer in ("other.docx=v2.docx", "copy.docx=v9.docx", "copy.docx"):
             code, _, err = self.run_it("--base", answer)

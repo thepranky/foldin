@@ -85,7 +85,7 @@ def _identity(item):
     if isinstance(item, Layout):
         return ("layout", item.story, item.para_key, tuple((s.name, s.new) for s in item.settings))
     if isinstance(item, NoteInsert):
-        return ("note", item.story, item.para_key, item.offset, normalize(item.note.text)[0], note_layout(item.note.xml))
+        return ("note", item.story, item.para_key, item.offset, normalize(item.note.text)[0], note_layout(item.note.xml), item.nth)
     if isinstance(item, NoteDelete):
         return ("no note", item.note_story)
     if isinstance(item, ParaDelete):
@@ -391,12 +391,38 @@ def differences(first, second):
         return note, normalize(note.text)[0], note_layout(note.xml) if getattr(note, "xml", None) else None
 
     mine = [seen(n)[1:] for n in first.notes]
-    for note, words, shape in map(seen, second.notes):
+    places = _note_places(first) if isinstance(first, ParaInsert) else None
+    theirs = _note_places(second) if places is not None else None
+    for k, (note, words, shape) in enumerate(map(seen, second.notes)):
+        how, detail = None, ""
         if (words, shape) not in mine:
             # The same words in a table laid out otherwise is another note too: 100 under Price is not 100 under Limit.
             how = f"New {note.kind}" if words not in [w for w, _ in mine] else f"{note.kind.capitalize()} layout change"
+        elif theirs is not None and k < len(theirs) and theirs[k] not in places:
+            # The same note on other words of the same clause.
+            how, detail = f"{note.kind.capitalize()} place change", f'after "{theirs[k][-40:]}"'
+        if how:
             out.append(Unplaced(second.input, second.author, second.story, getattr(second, "para_key", None) or getattr(second, "after_key", None),
-                                note.text, f"{how} by {second.author}"))
+                                note.text, f"{how} by {second.author}", detail))
+    return out
+
+
+def _note_places(item):
+    """The words before each footnote or endnote mark of a new clause, in order."""
+    from lxml import etree
+
+    try:
+        element = etree.fromstring(item.source_xml)
+    except (TypeError, ValueError, etree.XMLSyntaxError):
+        return []
+    out, text = [], ""
+    for node in element.iter(W + "t", W + "tab", W + "footnoteReference", W + "endnoteReference"):
+        if node.tag == W + "t":
+            text += node.text or ""
+        elif node.tag == W + "tab":
+            text += "\t"
+        else:
+            out.append(normalize(text)[0])
     return out
 
 

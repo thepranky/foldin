@@ -384,6 +384,10 @@ def _carry_others(out, changes, pairings, names, base, current):
                 continue
         if pairing is None:
             out.unplaced.append(replace(unplaced_change(item), story=names.get(item.story, item.story), para_key=None))
+        elif isinstance(item, (Format, NoteInsert)) and _in_struck_row(current, pairing.base.story, pairing.base.key):
+            # The current version takes the whole row out with tracking: what is added to it would go out with it.
+            out.unplaced.append(replace(unplaced_change(item), story=pairing.base.story, para_key=pairing.base.key,
+                                        detail="the current version deletes this row with tracking"))
         elif isinstance(item, Format):
             _carry_format(out, item, pairing, current)
         elif isinstance(item, Layout):
@@ -680,7 +684,14 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         first = edits[0]
         out.unplaced.append(Unplaced(changes.input, first.author, para.story, None, apply_edits(para.text, edits),
                                      "paragraph removed since"))
-    there = {(c.para_key, c.start, c.end, c.author, normalize(c.text)[0]) for c in current.comments}
+    # A reply is the same only under the same comment.
+    by_id = {c.id: c for c in current.comments}
+
+    def under(c):
+        parent = by_id.get(c.parent_id)
+        return (parent.author, normalize(parent.text)[0]) if parent else None
+
+    there = {(c.para_key, c.start, c.end, c.author, normalize(c.text)[0], under(c)) for c in current.comments}
     # A comment on words the current version has added too: it is there if it is on those words.
     on_words = {}
     for c in current.comments:
@@ -700,15 +711,28 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             same_words = on_words.get((pairing.base.key, comment.new_words, *said), []) if comment.new_words else []
             text = current_paras[pairing.base.key].text if same_words else ""
             same_words = [c for c in same_words if _ends_alike(text[:c.start], comment.words_after)]
-            if (pairing.base.key, start, end, *said) in there or same_words:
+            same_words = [c for c in same_words if under(c) == comment.parent_key]
+            if (pairing.base.key, start, end, *said, comment.parent_key) in there or same_words:
                 out.duplicates += 1  # the current version already has this comment here
                 continue
-            out.comments.append(replace(comment, para_key=pairing.base.key, start=start, end=end))
+            ends_in = None
+            if comment.ends_in and (last := pairings.get(comment.ends_in[0])) is not None and not last.doubtful:
+                ends_in = (last.base.key, last.base_position(comment.ends_in[1], end=True))
+            out.comments.append(replace(comment, para_key=pairing.base.key, start=start, end=end, ends_in=ends_in))
             continue
-        anchor = current_paras.get(before.get(comment.para_key)) or next(iter(current_paras.values()), None)
-        if anchor is not None:
-            out.comments.append(NewComment(comment.input, anchor.story, anchor.key, len(anchor.text), len(anchor.text), comment.ref,
-                                           comment.parent_key))
+        anchor = current_paras.get(before.get(comment.para_key))
+        was = base_paras.get(comment.para_key)
+        # A clause removed since keeps its comment beside where it was, at the end of the clause before it; not a
+        # table cell, where the one before may be in another table that reads alike.
+        if comment.on_struck or (was is not None and not was.in_table and anchor is not None and not anchor.in_table):
+            anchor = anchor or next(iter(current_paras.values()), None)
+            if anchor is not None:
+                out.comments.append(NewComment(comment.input, anchor.story, anchor.key, len(anchor.text), len(anchor.text), comment.ref,
+                                               comment.parent_key))
+            continue
+        # Its clause is gone from the current version: say so, with the comment's words.
+        out.unplaced.append(Unplaced(changes.input, comment.ref.author, anchor.story if anchor else "body", anchor.key if anchor else None,
+                                     comment.ref.text, f"Comment by {comment.ref.author}", "paragraph removed since"))
     for item in changes.unsupported:
         key = item.para_key
         mapped = pairings[key].base.key if key in pairings else None

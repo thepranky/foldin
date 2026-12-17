@@ -150,12 +150,29 @@ def _table_steps(base, copy):
     return steps
 
 
+@dataclass(eq=False)
+class _Labelled:
+    """A table, read with the line before it: like tables under "Schedule for York" and "Schedule for Leeds" differ."""
+    table: Table
+    text: str
+
+
+def _labelled(blocks):
+    out, label = [], ""
+    for block in blocks:
+        if isinstance(block, Table):
+            out.append(_Labelled(block, f"{label}\n{block.text}" if label else block.text))
+        else:
+            label = block.text
+    return out
+
+
 def _steps(base, copy, previous, in_cell):
     from foldin.changes import align
 
-    ours, theirs = [b for b in base if isinstance(b, Table)], [c for c in copy if isinstance(c, Table)]
+    ours, theirs = _labelled(base), _labelled(copy)
     out, i, j = [], 0, 0
-    pairs = [(b, c) for action, b, c in align(ours, theirs) if action == "pair"]
+    pairs = [(b.table, c.table) for action, b, c in align(ours, theirs) if action == "pair"]
     for b, c in [*pairs, (None, None)]:
         end_i = next((k for k, x in enumerate(base) if x is b), len(base))
         end_j = next((k for k, x in enumerate(copy) if x is c), len(copy))

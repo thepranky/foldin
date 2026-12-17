@@ -33,8 +33,10 @@ class BaseMatch:
     candidates: list
 
 
-def _paragraphs(view):
-    return [normalize(p.original)[0] for story in view.stories.values() for p in story.paras]
+def _paragraphs(view, *, accepted=False):
+    """The document's paragraphs, with its tracked changes rejected, or ``accepted``."""
+    return [normalize(p.text if accepted else p.original)[0] for story in view.stories.values() for p in story.paras
+            if not (accepted and getattr(p, "struck_out", False))]
 
 
 def _matched(a, b):
@@ -70,7 +72,10 @@ def distance(a, b, *, ordered=False):
         # Spaces are in every document, so they say nothing about whether this is a copy of it.
         ta, tb = _words(" ".join(a[i1:i2])), _words(" ".join(b[j1:j2]))
         total += len(ta) + len(tb)
-        if tag != "equal":
+        if tag == "replace" and i2 - i1 == j2 - j1:
+            # As many paragraphs on each side: each is most likely a rewrite of the other, compared exactly.
+            differ += len(ta) + len(tb) - 2 * sum(_matched(_words(x), _words(y))[ordered] for x, y in zip(a[i1:i2], b[j1:j2]))
+        elif tag != "equal":
             differ += len(ta) + len(tb) - 2 * _matched(ta, tb)[ordered]
     return differ, total
 
@@ -80,12 +85,17 @@ def match_base(copy, versions) -> BaseMatch:
     rows, same = [], []
     texts = {}
     for version_id, version in versions:
-        paragraphs = _paragraphs(version)
-        texts[version_id] = paragraphs
-        if paragraphs == target:
+        # A version sent out with changes pending may come back with them accepted: it is the nearer reading of the two.
+        readings = [_paragraphs(version)]
+        accepted = _paragraphs(version, accepted=True)
+        if accepted != readings[0]:
+            readings.append(accepted)
+        if target in readings:
+            texts[version_id] = target
             same.append((version_id, 1.0))
             continue
-        differ, total = distance(target, paragraphs)
+        (differ, total), paragraphs = min(((distance(target, r), r) for r in readings), key=lambda found: found[0][0])
+        texts[version_id] = paragraphs
         if not _shares_a_word(target, paragraphs):
             differ = total  # punctuation in common is no likeness
         rows.append((version_id, differ, round(1 - differ / total, 4) if total else 0.0, None))

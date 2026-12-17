@@ -100,7 +100,7 @@ def _row(item, paras):
         return {"kind": kind, **row, words: change.wording, **({"detail": change.detail} if change.detail else {})}
     if isinstance(item, Unsupported):
         return {"kind": item.description.lower(), **row, "words": item.wording, **({"detail": item.detail} if item.detail else {}), "can_be_merged": False}
-    return {"kind": "reply" if item.parent_key else "comment", **row, "author": item.ref.author, "on": text[item.start:item.end], "new": item.ref.text}
+    return {"kind": "reply" if item.parent_key else "comment", **row, "author": item.ref.author, "on": item.new_words or text[item.start:item.end], "new": item.ref.text}
 
 
 def _changes(args):

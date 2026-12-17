@@ -112,6 +112,8 @@ class NoteInsert:
     # and how many new notes' numbers come between that one, or the words, and it.
     after_note: str | None = None
     past_notes: int = 0
+    # How many new notes saying the same come before it at that place: two alike are two notes.
+    nth: int = 0
 
 
 @dataclass(frozen=True)
@@ -215,6 +217,10 @@ class NewComment:
     new_words: str = ""
     # What comes just before those words in the copy, to tell them from the same words elsewhere.
     words_after: str = ""
+    # On a clause this person took out: it says why, so it stays beside where the clause was.
+    on_struck: bool = False
+    # Where a range that goes on into a later paragraph ends: (that paragraph, offset).
+    ends_in: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -1043,8 +1049,6 @@ def _look_changes(index, pairing, before, after, author):
 
 
 def _pair_edits(index, pairing, author, before, after):
-    from foldin.formatting import settings_between
-
     base, copy = pairing.base, pairing.copy
     edits, automatic = [], 0
     for tag, a1, a2, b1, b2 in pairing.opcodes:
@@ -1061,63 +1065,86 @@ def _pair_edits(index, pairing, author, before, after):
             moved = _where_struck(base.text, copy.text, start, end, cs, ce, near)
             if base.text[moved[0]:moved[1]] == "".join(s.text for s in near):
                 spans = near
-        start, end, cs, ce = _within_word(base.text, copy, start, end, cs, ce, spans)
-        start, end, cs, ce = _where_struck(base.text, copy.text, start, end, cs, ce, spans)
-        # A retyped phrase keeps some of its words, so the deletion may sit a few words away from the word that differs.
-        # Text next to the gap that someone inserted with tracking shows who made the change.
-        beside = [a for a in copy.inserted_by[max(0, cs - 1):ce + 1] if a is not None]
-        deleter = (spans[0].author, spans[0].date, "tracked") if spans else (beside[0], None, "tracked") if beside else (author, None, "untracked")
-        segments = _segments(_filled(copy.inserted_by[cs:ce], copy.text[cs:ce]), author)
-        if not segments:
-            edits.append(Edit(index, base.story, base.key, start, end, "", deleter[0], deleter[1], deleter[2], struck=_struck_by(base.text, start, end, spans)))
-            continue
-        # A footnote number at this place: do the new words follow it in the copy?
-        past_note = start == end and any(cs - 1 <= n.offset <= cs for n in copy.notes)
-        first = segments[0]
-        if start != end and first[2] != deleter[0]:
-            edits.append(Edit(index, base.story, base.key, start, end, "", deleter[0], deleter[1], deleter[2], struck=_struck_by(base.text, start, end, spans)))
-            start = end
-        for s, e, name, tracked in segments:
-            for s2, e2 in _same_look(copy, after, cs + s, cs + e):
-                # New words look like the first word they replace, or the word before them, unless the copy says otherwise.
-                _, old, old_link = before.at(start if start != end else start - 1)
-                run, new, link = after.at(next((k for k in range(s2, e2) if not copy.text[k].isspace()), s2))
-                # The new words are written after the last word they replace, which may be in another link than the first.
-                same_link = link == old_link and (start == end or before.at(end - 1)[2] == link)
-                edits.append(Edit(index, base.story, base.key, start, end, copy.text[s2:e2], name, None, "tracked" if tracked else "untracked",
-                                  settings_between(old, new, run), None if same_link else link, past_note=past_note,
-                                  notes=tuple((n.offset - s2, f"{n.kind}:{n.id}") for n in copy.notes
-                                                if s2 < n.offset < e2 or n.offset == s2 == cs and start != end),
-                                  struck=_struck_by(base.text, start, end, spans) if start != end else ()))
-                start = end
+        for start, end, cs, ce, spans in _tracked_pieces(base.text, copy, start, end, cs, ce, spans):
+            _add_edits(edits, index, pairing, author, before, after, start, end, cs, ce, spans)
     return edits, automatic
 
 
-def _within_word(old_text, copy, start, end, cs, ce, spans):
-    """Somebody added or struck out a few characters of a word with tracking, "500" to "5000": the comparison sees a
-    new word, but only those characters changed, and they are that person's."""
-    old, new = old_text[start:end], copy.text[cs:ce]
-    if start == end or cs == ce or old == new:
-        return start, end, cs, ce
+def _add_edits(edits, index, pairing, author, before, after, start, end, cs, ce, spans):
+    """The edits that turn base.text[start:end] into copy.text[cs:ce]."""
+    from foldin.formatting import settings_between
 
-    def untracked(a, b):
-        return all(copy.inserted_by[k] is None for k in range(a, b))
+    base, copy = pairing.base, pairing.copy
+    start, end, cs, ce = _where_struck(base.text, copy.text, start, end, cs, ce, spans)
+    # A retyped phrase keeps some of its words, so the deletion may sit a few words away from the word that differs.
+    # Text next to the gap that someone inserted with tracking shows who made the change.
+    beside = [a for a in copy.inserted_by[max(0, cs - 1):ce + 1] if a is not None]
+    deleter = (spans[0].author, spans[0].date, "tracked") if spans else (beside[0], None, "tracked") if beside else (author, None, "untracked")
+    segments = _segments(_filled(copy.inserted_by[cs:ce], copy.text[cs:ce]), author)
+    if not segments:
+        edits.append(Edit(index, base.story, base.key, start, end, "", deleter[0], deleter[1], deleter[2], struck=_struck_by(base.text, start, end, spans)))
+        return
+    # A footnote number at this place: do the new words follow it in the copy?
+    past_note = start == end and any(cs - 1 <= n.offset <= cs for n in copy.notes)
+    first = segments[0]
+    if start != end and first[2] != deleter[0]:
+        edits.append(Edit(index, base.story, base.key, start, end, "", deleter[0], deleter[1], deleter[2], struck=_struck_by(base.text, start, end, spans)))
+        start = end
+    for s, e, name, tracked in segments:
+        for s2, e2 in _same_look(copy, after, cs + s, cs + e):
+            # New words look like the first word they replace, or the word before them, unless the copy says otherwise.
+            _, old, old_link = before.at(start if start != end else start - 1)
+            run, new, link = after.at(next((k for k in range(s2, e2) if not copy.text[k].isspace()), s2))
+            # The new words are written after the last word they replace, which may be in another link than the first.
+            same_link = link == old_link and (start == end or before.at(end - 1)[2] == link)
+            edits.append(Edit(index, base.story, base.key, start, end, copy.text[s2:e2], name, None, "tracked" if tracked else "untracked",
+                              settings_between(old, new, run), None if same_link else link, past_note=past_note,
+                              notes=tuple((n.offset - s2, f"{n.kind}:{n.id}") for n in copy.notes
+                                            if s2 < n.offset < e2 or n.offset == s2 == cs and start != end),
+                              struck=_struck_by(base.text, start, end, spans) if start != end else ()))
+            start = end
 
-    grown = len(new) - len(old)
-    if not spans and grown > 0:
-        # Characters put in, at the start, the end or between: all of them tracked, the rest not. Where they went
-        # is where the tracking says, "paid" to "prepaid" being "pre" at the start, not "rep" after the "p".
-        for k in range(len(old) + 1):
-            if old[:k] == new[:k] and old[k:] == new[k + grown:] and untracked(cs, cs + k) and untracked(cs + k + grown, ce) \
-                    and all(copy.inserted_by[n] is not None for n in range(cs + k, cs + k + grown)):
-                return start + k, start + k, cs + k, cs + k + grown
-    struck = "".join(s.text for s in spans)
-    if spans and len(old) - len(new) == len(struck) and untracked(cs, ce):
-        # Characters struck out with tracking, where the tracking says they were.
-        k = spans[0].offset - cs
-        if 0 <= k <= len(new) and old[:k] == new[:k] and old[k:k + len(struck)] == struck and old[k + len(struck):] == new[k:]:
-            return start + k, start + k + len(struck), cs + k, cs + k
-    return start, end, cs, ce
+
+def _tracked_pieces(old_text, copy, start, end, cs, ce, spans):
+    """A change the comparison sees as one, split into what each person did with tracking.
+
+    "500" to "560" may be Ben striking out a "0" and putting in a "6", inside a word nobody else touched: when the
+    copy, its tracked changes undone, reads as the base here, each tracked insertion and deletion is a change of its
+    own, by whoever made it.
+    """
+    whole = [(start, end, cs, ce, spans)]
+    if not spans and all(a is None for a in copy.inserted_by[cs:ce]):
+        return whole
+    at = {}
+    for span in spans:
+        at.setdefault(span.offset, []).append(span)
+    before = "".join(["".join(s.text for s in at.get(k, ())) + ("" if copy.inserted_by[k] else copy.text[k]) for k in range(cs, ce)])
+    before += "".join(s.text for s in at.get(ce, ()))
+    if before != old_text[start:end]:
+        return whole
+    # Tracked changes side by side are one change, whoever made them: what each person did is told apart within it.
+    # Characters nobody touched between them make them separate changes.
+    pieces, b, k = [], start, cs
+
+    def add(b1, b2, k1, k2, struck):
+        last = pieces[-1] if pieces else None
+        if last is not None and last[1] == b1 and last[3] == k1:
+            last[1], last[3], last[4] = b2, k2, last[4] + struck
+        else:
+            pieces.append([b1, b2, k1, k2, struck])
+
+    while k <= ce:
+        for span in at.get(k, ()):
+            add(b, b + len(span.text), k, k, [span])
+            b += len(span.text)
+        if k == ce:
+            break
+        if copy.inserted_by[k] is None:
+            b, k = b + 1, k + 1
+            continue
+        add(b, b, k, k + 1, [])
+        k += 1
+    return [tuple(p) for p in pieces] or whole
 
 
 def _struck_beside(copy, start, end):
@@ -1269,6 +1296,31 @@ def styles_on_words(element):
             yield style
 
 
+def _section_layout(view):
+    """Which sections share a header or footer, kind by kind: Word lets a section show the one before it or its own.
+
+    None when the sections can't be compared (no body, or no headers and footers at all).
+    """
+    body = view.stories.get("body")
+    if body is None:
+        return None
+    count = sum(1 for _ in body.root.iter(W + "sectPr"))
+    slots = {}
+    for name, story in view.stories.items():
+        for section, kind, kind_type in getattr(story, "slots", ()):
+            slots[section, kind, kind_type] = name
+    if not slots:
+        return None
+    out = []
+    for kind in sorted({(k, t) for _, k, t in slots}):
+        shown, groups, last = [], {}, None
+        for section in range(count):
+            last = slots.get((section, *kind), last)  # a section without its own shows the one before it
+            shown.append(groups.setdefault(last, len(groups)))
+        out.append((kind, tuple(shown)))
+    return tuple(out)
+
+
 def missing_styles(item, view):
     """The styles a new clause is in that ``view`` doesn't have."""
     package = _details_of(view)[0]
@@ -1338,6 +1390,10 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
 
     def report(story, key, kind, wording, detail=""):
         unsupported.append(Unsupported(input, story, key, f"{kind} by {author}", wording, detail))
+
+    sections = _section_layout(base), _section_layout(copy)
+    if None not in sections and sections[0] != sections[1]:
+        report("body", None, "Header or footer change", "", "which header or footer a section shows")
 
     def carried(settings):
         """Can the formatting be carried, or does it hide words or need a style the document doesn't have?"""
@@ -1660,8 +1716,11 @@ def _note_changes(input, base, copy, package, pairings, holders, removed, new, e
             old = [n for n, r in enumerate(earlier) if f"{r.kind}:{r.id}" not in new]
             # Named as in the base version: Word numbers notes afresh in each copy.
             follows = as_base.get(f"{earlier[old[-1]].kind}:{earlier[old[-1]].id}") if old else None
+            says = normalize(note.text)[0]
+            alike = sum(1 for r in earlier if f"{r.kind}:{r.id}" in new and (n := _note(copy, package, r.kind, r.id)) is not None
+                        and normalize(n.text)[0] == says)
             others.append(NoteInsert(input, pairing.base.story, pairing.base.key, pairing.base_position(ref.offset, end=True), note, ref.author or author, None,
-                                     after_note=follows, past_notes=len(earlier) - (old[-1] + 1 if old else 0)))
+                                     after_note=follows, past_notes=len(earlier) - (old[-1] + 1 if old else 0), nth=alike))
     edits[:] = [replace(e, notes=tuple((at, inside[found]) for at, found in e.notes if found in inside)) if isinstance(e, Edit) and e.notes else e for e in edits]
 
 
@@ -1775,13 +1834,17 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
             start = pairing.base_position(comment.start)
             end = max(start, pairing.base_position(comment.end, end=True))
             text = copy_paras[comment.para_key].text
-            words = text[comment.start:comment.end] if start == end and comment.start < comment.end else ""
+            # On words the copy changed: on those words, once they are written, not on the ones they replace.
+            changed = normalize(pairing.base.text[start:end])[0] != normalize(text[comment.start:comment.end])[0]
+            words = text[comment.start:comment.end] if (start == end or changed) and comment.start < comment.end and not comment.end_key else ""
+            last = pairings.get(comment.end_key)
+            ends_in = (last.base.key, last.base_position(comment.end_offset, end=True)) if last is not None and last.base.story == pairing.base.story else None
             out.append(NewComment(input, pairing.base.story, pairing.base.key, start, end, comment, parent_key, words,
-                                  text[max(0, comment.start - 40):comment.start] if words else ""))
+                                  text[max(0, comment.start - 40):comment.start] if words else "", ends_in=ends_in))
             continue
         if comment.para_key in struck_at:  # on a clause this person took out: people say why
             para = base_paras[struck_at[comment.para_key]]
-            out.append(NewComment(input, para.story, para.key, 0, len(para.text), comment, parent_key))
+            out.append(NewComment(input, para.story, para.key, 0, len(para.text), comment, parent_key, on_struck=True))
             continue
         # A comment on a new paragraph, or with no anchor, sits at the end of the paragraph before it.
         key = comment.para_key

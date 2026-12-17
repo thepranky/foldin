@@ -5,6 +5,8 @@ from tests.fixtures import Del, Ins, P, docx
 from tests.test_fifth_review import accepted, reject
 from tests.test_fourth_review import merge
 
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
 
 def paragraph(*parts):
     return docx(P(*parts))
@@ -37,6 +39,27 @@ class BaseChoice(unittest.TestCase):
                                  {"old": tariff(split, False, 30)}, when="2026-12-01T09:00:00Z")
                 self.assertEqual(result.report["inputs"][0]["base_version_id"], "old")
 
+    def test_many_lines_each_with_rates_in_another_order_are_told_apart(self):
+        from foldin import MergeInput, combine
+
+        def rates(day, night, days):
+            return docx(*(P(f"Site {i}. Day rate GBP {day} per hour. Night rate GBP {night} per hour.") for i in range(1, 41)),
+                        P("Service of notices"), P(f"Notice must be given within {days} days."))
+
+        result = combine(("now", rates(80, 40, 30)), [MergeInput("anne.docx", rates(40, 80, 45), "Anne")], {"old": rates(40, 80, 30)},
+                         when="2026-12-01T09:00:00Z")
+        self.assertEqual(result.report["inputs"][0]["base_version_id"], "old")
+
+    def test_a_copy_of_a_version_with_its_changes_accepted_is_matched_to_it(self):
+        from foldin import MergeInput, combine
+        from tests.fixtures import Ins
+
+        schedules = [f"Schedule {n}. The contractor shall retain payroll records for site {n} until expiry." for n in range(1, 9)]
+        sent = docx(P("The buyer shall pay each invoice within 30 days."), *(P(Ins(t, "Lee")) for t in schedules))
+        returned = docx(P("The buyer shall pay each invoice within 45 days."), *map(P, schedules))
+        result = combine(("v1", sent), [MergeInput("anne.docx", returned, "Anne")], {}, when="2026-12-01T09:00:00Z")
+        self.assertEqual(result.report["inputs"][0]["base_version_id"], "v1")
+
     def test_a_short_note_sharing_only_punctuation_is_no_copy(self):
         from foldin import MergeError
         with self.assertRaises(MergeError) as caught:
@@ -66,6 +89,22 @@ class TrackedInCopy(unittest.TestCase):
         result = merge(paragraph("Liability is limited to GBP 4560 per claim."), copy)
         self.assertEqual(reject(result.docx, "Ben"), ["Liability is limited to GBP 4560 per claim."])
         self.assertEqual(reject(result.docx, "Anne"), ["Liability is limited to GBP 450 per claim."])
+
+    def test_several_peoples_tracked_characters_in_one_figure_stay_theirs(self):
+        cases = [  # (pieces: text, or (kind, text, who)), what rejecting each person gives
+            (["5", ("del", "0", "Ben"), ("ins", "6", "Ben"), "0"], {"Ben": "500", "Cara": "560"}),
+            ([("ins", "1", "Ben"), "500", ("ins", "0", "Cara")], {"Ben": "5000", "Cara": "1500"}),
+            (["50", ("del", "0", "Ben"), ("ins", "5", "Cara")], {"Ben": "5005", "Cara": "50"}),
+        ]
+        for pieces, rejected in cases:
+            parts = [p if isinstance(p, str) else (Ins if p[0] == "ins" else Del)(p[1], p[2]) for p in pieces]
+            old = "".join(p if isinstance(p, str) else p[1] for p in pieces if isinstance(p, str) or p[0] == "del")
+            new = "".join(p if isinstance(p, str) else p[1] for p in pieces if isinstance(p, str) or p[0] == "ins")
+            with self.subTest(new):
+                result = merge(paragraph(f"The cap is GBP {old} per contract."), paragraph("The cap is GBP ", *parts, " per contract."))
+                self.assertEqual(reject(result.docx, "Anne"), [f"The cap is GBP {new} per contract."])
+                for who, figure in rejected.items():
+                    self.assertEqual(reject(result.docx, who), [f"The cap is GBP {figure} per contract."])
 
     def test_tracked_characters_go_where_the_tracking_puts_them(self):
         for before, added, after in [("", "pre", "paid"), ("45", "5", "0"), ("7", "78", "75")]:
@@ -160,6 +199,73 @@ class Headers(unittest.TestCase):
         self.assertEqual(accepted_text, {"word/header1.xml": "Strictly confidential pricing", "word/header2.xml": "Public terms"})
 
 
+def three_sections(refs):
+    """Three sections, each showing the header in ``refs`` ("A", "B" or None for the one before)."""
+    import io
+    from zipfile import ZipFile
+
+    data = docx(P("Terms."), P("Schedule A."), P("Schedule B."), header="Private draft")
+    with ZipFile(io.BytesIO(data)) as z:
+        parts = {n: z.read(n) for n in z.namelist()}
+    parts["word/header2.xml"] = parts["word/header1.xml"].replace(b"Private draft", b"Public extract")
+    parts["word/_rels/document.xml.rels"] = parts["word/_rels/document.xml.rels"].replace(b"</Relationships>",
+        b'<Relationship Id="rIdHeader2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/></Relationships>')
+    parts["[Content_Types].xml"] = parts["[Content_Types].xml"].replace(
+        b"</Types>", b'<Override PartName="/word/header2.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>')
+
+    def section(ref):
+        own = f'<w:headerReference w:type="default" r:id="rIdHeader{1 if ref == "A" else 2}"/>' if ref else ""
+        return f"<w:sectPr>{own}</w:sectPr>".encode()
+
+    body = parts["word/document.xml"]
+    body = body.replace(b'<w:sectPr><w:headerReference w:type="default" r:id="rIdHeader1"/></w:sectPr>', section(refs[2]))
+    pieces = body.split(b"<w:p>")  # the three paragraphs follow the first piece
+    for n, ref in ((1, refs[0]), (2, refs[1])):
+        pieces[n] = b"<w:pPr>" + section(ref) + b"</w:pPr>" + pieces[n]
+    body = b"<w:p>".join(pieces)
+    parts["word/document.xml"] = body
+    out = io.BytesIO()
+    with ZipFile(out, "w") as z:
+        for name, raw in parts.items():
+            z.writestr(name, raw)
+    return out.getvalue()
+
+
+class Sections(unittest.TestCase):
+    def test_a_section_showing_another_header_is_reported(self):
+        result = merge(three_sections(["A", "B", None]), three_sections(["A", None, "B"]))
+        self.assertEqual([u["reason"] for u in result.report["unplaced"]], ["Header or footer change by Anne"])
+
+    def test_the_same_headers_are_no_change(self):
+        result = merge(three_sections(["A", "B", None]), three_sections(["A", "B", None]))
+        self.assertEqual(result.report["unplaced"], [])
+
+    def test_a_new_first_clause_in_a_content_control_goes_inside_it(self):
+        import io
+        import re
+        from zipfile import ZipFile
+
+        def controlled(*lines):
+            data = docx(P("Terms."), P("Optional guarantee"), *map(P, lines), P("End."))
+            with ZipFile(io.BytesIO(data)) as z:
+                parts = {n: z.read(n) for n in z.namelist()}
+            body = parts["word/document.xml"].decode()
+            paras = re.findall(r"<w:p>.*?</w:p>", body, flags=re.S)
+            inside = "".join(paras[2:-1])
+            body = body.replace(inside, f'<w:sdt><w:sdtPr><w:alias w:val="Optional guarantee"/><w:id w:val="303"/></w:sdtPr><w:sdtContent>{inside}</w:sdtContent></w:sdt>')
+            parts["word/document.xml"] = body.encode()
+            out = io.BytesIO()
+            with ZipFile(out, "w") as z:
+                for name, raw in parts.items():
+                    z.writestr(name, raw)
+            return out.getvalue()
+
+        result = merge(controlled("The guarantor pays on demand."), controlled("The guarantor must deposit security.", "The guarantor pays on demand."))
+        from tests.test_fourth_review import xml
+        control = next(xml(result.docx).iter("{*}sdtContent"))
+        self.assertEqual("".join(t.text or "" for t in control.iter("{*}t")), "The guarantor must deposit security.The guarantor pays on demand.")
+
+
 class Notes(unittest.TestCase):
     def test_two_people_deleting_one_note_each_keep_their_own(self):
         from lxml import etree
@@ -179,6 +285,50 @@ class Notes(unittest.TestCase):
         result = merge(base, put(base, D, root))
         kept = {who: len(list(xml(docx_rejecting(result.docx, who)).iter(W + "footnoteReference"))) for who in ("Ben", "Cara")}
         self.assertEqual(kept, {"Ben": 1, "Cara": 1})
+
+
+def noted(*paras, notes=(), after=None):
+    """A document with ``notes`` at the end of its first paragraph, or after the words ``after`` there."""
+    from tests.test_fifth_review import put
+    from tests.test_fourth_review import D, xml
+
+    data = docx(*paras, footnotes=notes)
+    if after is None:
+        return data
+    root = xml(data)
+    first = next(root.iter(W + "p"))
+    marks = [m.getparent() for m in first.iter(W + "footnoteReference")]
+    text = ""
+    for run in first.findall(W + "r"):
+        text += "".join(t.text or "" for t in run.iter(W + "t"))
+        if text == after:
+            for mark in reversed(marks):
+                run.addnext(mark)
+            break
+    return put(data, D, root)
+
+
+class RepeatedNotes(unittest.TestCase):
+    def test_two_alike_notes_at_one_place_are_two(self):
+        from tests.test_fourth_review import xml
+
+        def count(data):
+            return len(list(xml(data).iter(W + "footnoteReference")))
+
+        base = docx(P("The seller pays costs."))
+        one, two = (noted(P("The seller pays costs."), notes=["Local taxes only."] * n) for n in (1, 2))
+        for first, second, kept in ((one, two, {"Anne": 2, "Ben": 1}), (two, one, {"Anne": 1, "Ben": 2})):
+            with self.subTest(kept):
+                result = merge(base, first, second)
+                self.assertEqual(count(result.docx), 2)
+                self.assertEqual({who: count(docx_rejecting(result.docx, who)) for who in ("Anne", "Ben")}, kept)
+
+    def test_the_same_new_clause_with_its_note_on_other_words_is_reported(self):
+        clause = P("Storage", " and delivery", " are charged separately.")
+        base = docx(P("Payment in advance."))
+        anne, ben = (noted(clause, P("Payment in advance."), notes=["Subject to the cap."], after=words) for words in ("Storage", "Storage and delivery"))
+        result = merge(base, anne, ben)
+        self.assertEqual([(u["reason"], u["detail"]) for u in result.report["unplaced"]], [("Footnote place change by Ben", 'after "Storage and delivery"')])
 
 
 def docx_rejecting(data, who):
@@ -331,6 +481,34 @@ class Moves(unittest.TestCase):
 
 
 class PendingRowDeletion(unittest.TestCase):
+    def test_a_note_added_to_a_row_the_current_version_deletes_is_reported(self):
+        from lxml import etree
+
+        from foldin import MergeInput, combine
+        from tests.fixtures import T
+        from tests.test_fifth_review import put
+        from tests.test_fourth_review import D, xml
+
+        W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+        def schedule(note=False, struck=False):
+            data = docx(P("Rates."), T([["Audit", "GBP 100"], ["Storage", "GBP 100"]]), P("End."), footnotes=["Audit only."] if note else ())
+            root = xml(data)
+            row = next(root.iter(W + "tr"))
+            if note:
+                mark = next(root.iter(W + "footnoteReference")).getparent()
+                list(row.iter(W + "p"))[1].append(mark)
+            if struck:
+                properties = etree.Element(W + "trPr")
+                row.insert(0, properties)
+                etree.SubElement(properties, W + "del", {W + "id": "42", W + "author": "Legal", W + "date": "2026-11-01T00:00:00Z"})
+            return put(data, D, root)
+
+        result = combine(("now", schedule(struck=True)), [MergeInput("anne.docx", schedule(note=True), "Anne", "old")], {"old": schedule()},
+                         when="2026-12-01T09:00:00Z")
+        self.assertEqual(result.report["inputs"][0]["status"], "unplaced")
+        self.assertEqual([u["detail"] for u in result.report["unplaced"]], ["the current version deletes this row with tracking"])
+
     def test_a_clause_added_in_a_table_in_a_deleted_row_is_reported(self):
         from lxml import etree
 
@@ -413,6 +591,70 @@ def comment_rows(result):
     return sorted((c.text, texts[c.para_key][c.start:c.end], c.parent_id is not None) for c in view.comments)
 
 
+def ranges(data):
+    """Each comment's words, read from where its range starts to where it ends, across paragraphs."""
+    from tests.test_fourth_review import xml
+
+    out, open_ = {}, set()
+    for node in xml(data).iter():
+        name = node.tag.rpartition("}")[2]
+        if name == "commentRangeStart":
+            open_.add(node.get(W + "id"))
+            out.setdefault(node.get(W + "id"), "")
+        elif name == "commentRangeEnd":
+            open_.discard(node.get(W + "id"))
+        elif name == "t":
+            for at in open_:
+                out[at] += node.text or ""
+    return sorted(out.values())
+
+
+def cross_paragraph(data):
+    """Make comment 1 run on to where comment 9 ends, in the next paragraph."""
+    import io
+    import re
+    from zipfile import ZipFile
+
+    with ZipFile(io.BytesIO(data)) as z:
+        parts = {n: z.read(n) for n in z.namelist()}
+    body = parts["word/document.xml"].decode()
+    body = re.sub(r'<w:commentRangeEnd w:id="1"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="1"/></w:r>', "", body)
+    body = body.replace('<w:commentRangeStart w:id="9"/>', "").replace('w:id="9"', 'w:id="1"')
+    parts["word/document.xml"] = body.encode()
+    out = io.BytesIO()
+    with ZipFile(out, "w") as z:
+        for name, raw in parts.items():
+            z.writestr(name, raw)
+    return out.getvalue()
+
+
+class CommentRanges(unittest.TestCase):
+    def test_a_range_across_two_clauses_keeps_both(self):
+        from tests.fixtures import C, Comment
+
+        base = docx(P("The tenant shall pay costs on demand."), P("Payment excludes VAT and duties."))
+        copy = cross_paragraph(docx(P("The tenant shall pay ", C(1, "costs on demand.")), P(C(9, "Payment excludes VAT"), " and duties."),
+                                    comments=[Comment(1, "Anne", "Check scope.")]))
+        self.assertEqual(ranges(merge(base, copy).docx), ["costs on demand.Payment excludes VAT"])
+
+    def test_a_comment_on_some_of_the_new_words_is_on_those(self):
+        from tests.fixtures import C, Comment
+
+        base = docx(P("The tenant shall pay reasonable costs on demand."))
+        for on, words in (("expenses", ["The tenant shall pay documented ", C(1, "expenses"), " on demand."]),
+                          ("documented expenses", ["The tenant shall pay ", C(1, "documented expenses"), " on demand."])):
+            with self.subTest(on):
+                copy = docx(P(*words), comments=[Comment(1, "Anne", "Check scope.")])
+                self.assertEqual(ranges(merge(base, copy).docx), [on])
+
+    def test_a_comment_on_words_still_pending_insertion_is_on_them(self):
+        from tests.fixtures import C, Comment
+
+        current = docx(P("The tenant shall pay ", Ins("reasonable costs", "Legal"), " on demand."))
+        copy = docx(P("The tenant shall pay reasonable ", C(1, "costs"), " on demand."), comments=[Comment(1, "Anne", "Check scope.")])
+        self.assertEqual(ranges(merge(current, copy).docx), ["costs"])
+
+
 class Comments(unittest.TestCase):
     def test_the_same_comment_on_two_places_is_kept_on_both(self):
         result = several(timing(), timing(on=0), timing(on=1))
@@ -486,6 +728,56 @@ class Comments(unittest.TestCase):
                 view = read_docx(several(provide(), *copies).docx)
                 self.assertEqual(sorted((c.start, c.end) for c in view.comments), [(8, 14), (25, 31)][2 - len(copies):])
 
+    def test_a_reply_to_a_comment_from_an_older_program_is_a_reply(self):
+        import io
+        import re
+        from zipfile import ZipFile
+
+        from foldin.reading import read_docx
+
+        with ZipFile(io.BytesIO(timing(on=0))) as z:
+            parts = {n: z.read(n) for n in z.namelist() if n != "word/commentsExtended.xml"}
+        parts["word/comments.xml"] = re.sub(rb' w14:paraId="[^"]*"', b"", parts["word/comments.xml"])
+        parts["word/_rels/document.xml.rels"] = re.sub(rb"<Relationship [^>]*commentsExtended[^>]*/>", b"", parts["word/_rels/document.xml.rels"])
+        parts["[Content_Types].xml"] = re.sub(rb"<Override [^>]*commentsExtended[^>]*/>", b"", parts["[Content_Types].xml"])
+        out = io.BytesIO()
+        with ZipFile(out, "w") as z:
+            for name, raw in parts.items():
+                z.writestr(name, raw)
+        view = read_docx(merge(out.getvalue(), timing(on=0, reply=True)).docx)
+        by_id = {c.id: c for c in view.comments}
+        self.assertEqual([by_id[c.parent_id].text for c in view.comments if c.parent_id is not None], ["Confirm timing."])
+
+    def test_the_same_reply_to_two_questions_is_two_replies(self):
+        from foldin import MergeInput, combine
+        from foldin.reading import read_docx
+        from tests.fixtures import C, Comment
+
+        def asked(answered=()):
+            comments = [Comment(1, "Lee", "Confirm timing."), Comment(3, "Lee", "Confirm calendar days.")]
+            comments += [Comment(10 + q, "Ben", "Confirmed.", parent=q) for q in answered]
+            import io
+            from zipfile import ZipFile
+
+            data = docx(P("Terms."), P("Allow ", C(1, "30"), " days for approval."), comments=comments)
+            with ZipFile(io.BytesIO(data)) as z:
+                parts = {n: z.read(n) for n in z.namelist()}
+            body = parts["word/document.xml"]  # both questions on the same words, and a reply on its question's, as Word does
+            for n in [3, *(10 + q for q in answered)]:
+                body = body.replace(b'<w:commentRangeStart w:id="1"/>', f'<w:commentRangeStart w:id="1"/><w:commentRangeStart w:id="{n}"/>'.encode())
+                body = body.replace(b'<w:commentRangeEnd w:id="1"/>', f'<w:commentRangeEnd w:id="1"/><w:commentRangeEnd w:id="{n}"/><w:r><w:commentReference w:id="{n}"/></w:r>'.encode())
+            parts["word/document.xml"] = body
+            out = io.BytesIO()
+            with ZipFile(out, "w") as z:
+                for name, raw in parts.items():
+                    z.writestr(name, raw)
+            return out.getvalue()
+
+        result = combine(("now", asked([1])), [MergeInput("ben.docx", asked([3]), "Ben", "old")], {"old": asked()}, when="2026-12-01T09:00:00Z")
+        view = read_docx(result.docx)
+        by_id = {c.id: c for c in view.comments}
+        self.assertEqual(sorted(by_id[c.parent_id].text for c in view.comments if c.parent_id is not None), ["Confirm calendar days.", "Confirm timing."])
+
     def test_a_reply_goes_to_the_question_the_current_version_has_where_it_is(self):
         from foldin import MergeInput, combine
         from foldin.reading import read_docx
@@ -544,6 +836,26 @@ class Report(unittest.TestCase):
 
 
 class Sheets(unittest.TestCase):
+    def test_a_removed_schedule_table_keeps_its_changes_off_a_like_one(self):
+        from foldin import MergeInput, combine
+        from tests.fixtures import C, Comment, T
+
+        def schedules(names, change=None):
+            parts = []
+            for name in names:
+                fee = "GBP 750" if name == "Bath" and change == "rate" else "GBP 500"
+                parts += [P(f"Schedule for {name}"), T([["Service", "Fee"], ["Storage", C(1, fee) if name == "Bath" and change == "comment" else fee]])]
+            return docx(P("Rates."), *parts, P("End."), comments=[Comment(1, "Lee", "Check the Bath tariff.")] if change == "comment" else [])
+
+        three, two = ["York", "Bath", "Leeds"], ["York", "Leeds"]
+        for change in ("rate", "comment"):
+            with self.subTest(change):
+                result = combine(("now", schedules(two)), [MergeInput("anne.docx", schedules(three, change), "Anne", "old")],
+                                 {"old": schedules(three)}, when="2026-12-01T09:00:00Z")
+                self.assertEqual(accepted(result), accepted(merge(schedules(two), schedules(two))))
+                self.assertEqual(comment_rows(result)[1:], [])
+                self.assertTrue(result.report["unplaced"])
+
     def test_a_removed_sheet_keeps_its_edit_and_comment_off_the_others(self):
         from foldin import MergeInput, combine
         from tests.fixtures import C, Comment

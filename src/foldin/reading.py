@@ -163,6 +163,9 @@ class CommentRef:
     element: bytes
     done: bool = False
     links: dict = field(default_factory=dict)
+    # A range that ends in a later paragraph: that paragraph and where in it.
+    end_key: str | None = None
+    end_offset: int = 0
 
 
 @dataclass
@@ -478,8 +481,10 @@ def _read_docx(raw):
             row.para_key, row.start, row.end = key, offset, offset
         elif local == "commentRangeEnd" and comment_id in starts:
             start_key, _ = starts[comment_id]
-            # A range that ends in a later paragraph is anchored to the rest of its first paragraph.
+            # A range that ends in a later paragraph covers the rest of its first paragraph, and goes on there.
             row.end = offset if key == start_key else lengths[start_key]
+            if key != start_key:
+                row.end_key, row.end_offset = key, offset
         elif local == "commentReference" and row.para_key is None:
             row.para_key, row.start, row.end = key, offset, offset
     return DocView(stories=stories, comments=sorted(comments.values(), key=lambda c: c.id), raw=raw)

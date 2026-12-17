@@ -358,6 +358,15 @@ def _remember_inserters(element):
                 run.set(BY, mark.get(W + "author"))
 
 
+def _first_inside(element):
+    """The first block inside a content control or custom XML that starts with ``element``, or None."""
+    while element is not None and etree.QName(element).localname in {*BLOCK_WRAPPERS, "sdt"}:
+        element = next((c for c in element if c.tag not in {W + "sdtPr", W + "sdtEndPr", W + "customXmlPr"}), None)
+        if element is not None and element.tag in {W + "p", W + "tbl"}:
+            return element
+    return None
+
+
 def _shared_end(a, b):
     """How many characters ``a`` and ``b`` have in common at their ends."""
     n = 0
@@ -1209,6 +1218,11 @@ class _Writer:
             # The same goes for a content control that the new one is outside of.
             while element.getparent().tag not in CONTAINERS or len(list(element.iterancestors(W + "tbl"))) > item.depth or wrappers(element) > item.wrapped:
                 element = element.getparent()
+            if item.after_key and not item.before and wrappers(element) < item.wrapped:
+                # First in a content control that comes next: it goes in at the start of the control.
+                inside = _first_inside(element.getnext())
+                if inside is not None and wrappers(inside) == item.wrapped:
+                    return inside, "before"
         return element, "before" if item.before or item.after_key is None else "after"
 
     def apply_inserts(self, story, items, *, collision=None):
@@ -1263,9 +1277,29 @@ class _Writer:
     def _parent_para_id(self, item):
         """The comment a reply belongs to, in the file already or written in this merge. Two places may hold the same
         comment, so the one where the reply is comes first."""
-        there = [(c.para_key, c.start, c.para_id) for c in self.view.comments if (c.author, normalize(c.text)[0]) == item.parent_key]
+        there = [(c.para_key, c.start, c) for c in self.view.comments if (c.author, normalize(c.text)[0]) == item.parent_key]
         found = sorted([*self.written.get(item.parent_key, []), *there], key=lambda row: _nearness(row[0], row[1], item))
-        return found[0][2] if found else None
+        if not found:
+            return None
+        found = found[0][2]
+        return found if isinstance(found, str) or found is None else self._own_para_id(found)
+
+    def _own_para_id(self, comment):
+        """The paragraph id of a comment in the file: one written by an older program has none, and a reply needs it."""
+        if comment.para_id or not self._uses_para_ids():
+            return comment.para_id
+        element = next((c for c in self.comments.getroot().iter(W + "comment") if c.get(W + "id") == str(comment.id)), None)
+        paragraphs = element.findall(W + "p") if element is not None else []
+        if not paragraphs:
+            return None
+        para_id = self._para_id()
+        paragraphs[-1].set(W14 + "paraId", para_id)
+        paragraphs[-1].set(W14 + "textId", self._para_id())
+        entry = etree.SubElement(self.extended.getroot(), W15 + "commentEx")
+        entry.set(W15 + "paraId", para_id)
+        entry.set(W15 + "done", "0")
+        comment.para_id = para_id
+        return para_id
 
     def add_comments(self, point_ops):
         self.written = {}  # (author, words) -> [(clause, paraId)] of the comments this merge adds
@@ -1289,8 +1323,10 @@ class _Writer:
             if item.new_words:
                 self.on_new_words.append((item, start, end, reference))
                 continue
-            point_ops.setdefault(item.para_key, []).append((item.end, 1, [end, reference]))
-            point_ops[item.para_key].append((item.start, 0, [start]))
+            last, at = item.ends_in or (item.para_key, item.end)
+            point_ops.setdefault(last, []).append((at, 1, [end], True))
+            point_ops[last].append((at, 2, [reference], False))
+            point_ops.setdefault(item.para_key, []).append((item.start, 0, [start], True))
 
     def mark_new_words(self, text_ops):
         """Comments on new words, around those words now that they are written."""
@@ -1302,8 +1338,11 @@ class _Writer:
                         if isinstance(op, Edit) and op.end <= item.start and (op.start, op.end) != (item.start, item.end))
             found = [k for k in range(len(text)) if text.startswith(item.new_words, k)]
             if not found:
+                # The words didn't go in: the comment stays on the ones they would have replaced.
+                paragraph.split_at(item.end + moved)
+                paragraph.place_after_offset(item.end + moved, [end, reference])
                 paragraph.split_at(item.start + moved)
-                paragraph.place_after_offset(item.start + moved, [start, end, reference])
+                paragraph.place_after_offset(item.start + moved, [start])
                 continue
             # The same words may be there more than once: the ones with what the copy has before them, then the nearest.
             at = min(found, key=lambda k: (-_shared_end(text[:k], item.words_after), abs(k - item.start - moved)))
@@ -1337,9 +1376,10 @@ class _Writer:
         self.add_unplaced()
         for key, ops in point_ops.items():
             paragraph = _Paragraph(self.elements[key])
-            for offset, _, elements in sorted(ops, key=lambda o: (-o[0], -o[1])):
+            # The ends of a range go among the words it is on, even where those are somebody's insertion.
+            for offset, _, elements, among in sorted(ops, key=lambda o: (-o[0], -o[1])):
                 paragraph.split_at(offset)
-                paragraph.place_after_offset(offset, elements)
+                paragraph.place_after_offset(offset, elements, in_revision=among)
         text_ops = {}
         for item in self.plan.placed:
             if isinstance(item, (Edit, ParaDelete)):
