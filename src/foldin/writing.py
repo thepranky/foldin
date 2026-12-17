@@ -37,7 +37,6 @@ from foldin.changes import (
     Unplaced,
     apply_edits,
     collision_deleter,
-    collision_owners,
     collision_sides,
     collision_versions,
     joined_names,
@@ -377,9 +376,16 @@ class _Writer:
         self.next_revision = max(ids, default=0) + 1
         comment_ids = [int(c.get(W + "id")) for c in self.comments.getroot().iter(W + "comment")]
         self.next_comment = max(comment_ids, default=-1) + 1
-        para_ids = [int(v, 16) for tree in self.trees.values()
-                    for v in tree.xpath("//@w14:paraId | //@w14:textId", namespaces={"w14": W14_NS})]
-        self.next_para_id = max(para_ids + [0x00A00000]) + 1
+        # Keep comment paragraph ids first: replies refer to them in commentsExtended.
+        self.para_ids = set()
+        for name in ("paraId", "textId"):
+            for tree in sorted(self.trees.values(), key=lambda t: t is not self.comments):
+                for value in tree.xpath(f"//@w14:{name}", namespaces={"w14": W14_NS}):
+                    number = int(value, 16)
+                    if number in self.para_ids:
+                        del value.getparent().attrib[W14 + name]
+                    self.para_ids.add(number)
+        self.next_para_id = 0x00A00001
         self.new_comment_ids = {}  # (input, copy comment id) -> (new id, para id)
         self.relationships = {}  # part -> its relationships, once something is added
 
@@ -453,6 +459,8 @@ class _Writer:
         return element
 
     def _para_id(self):
+        while self.next_para_id in self.para_ids:
+            self.next_para_id += 1
         value = f"{self.next_para_id:08X}"
         self.next_para_id += 1
         return value
@@ -472,7 +480,7 @@ class _Writer:
             for paragraph in element.iter(W + "p"):
                 last = self._para_id()
                 paragraph.set(W14 + "paraId", last)
-                paragraph.set(W14 + "textId", "77777777")
+                paragraph.set(W14 + "textId", self._para_id())
             entry = etree.SubElement(self.extended.getroot(), W15 + "commentEx")
             entry.set(W15 + "paraId", last)
             if parent_para_id:
@@ -746,17 +754,14 @@ class _Writer:
         mark.set(W + "id", number)
         element = etree.fromstring(note.xml, parser=PARSER)
         element.set(W + "id", number)
+        _remember_inserters(element)
         self._plain(element)
         self._fresh_ids(element)
         self._import_links(element, dict(note.links), f"word/{note.kind}s.xml")
         for style in list(element.iter(W + "pStyle", W + "rStyle")):
             if not self._has_style(style.get(W + "val")):
                 style.getparent().remove(style)
-        for run in list(element.iter(W + "r")):
-            if run.find(W + f"{note.kind}Ref") is None:
-                wrapper = self._revision("ins", author)
-                run.addprevious(wrapper)
-                wrapper.append(run)
+        self._track_runs(element, author, note_ref=W + f"{note.kind}Ref")
         # Notes are kept in the order the text refers to them, as Word writes them.
         previous = None
         for other in self.trees["word/document.xml"].getroot().iter(W + f"{note.kind}Reference"):
@@ -820,18 +825,38 @@ class _Writer:
                 and any(c.tag != W + "rPr" for c in r) and not any(c.tag in kept for c in r)]
         self._delete([r for r in paragraph.own_runs() if r in runs or r in more], author, date)
 
+    def _side_owners(self, collision, sides):
+        """A shared wording has one representative. Someone with a different wording may share just one edit."""
+        owners = [{side[0].input} for side in sides]
+        if len(sides) == 1:
+            owners[0].update(collision.inputs)
+            return owners
+        for index in set(collision.inputs).difference(*owners):
+            matches = [i for i, side in enumerate(sides) if all(index in self.plan.made_by(m) for m in side)]
+            if len(matches) != 1:
+                # A clash carried from an older version may have only a joined name, with no entry in plan.shared.
+                # Tracked names can differ from the names on the files.
+                matches = [i for i, side in enumerate(sides) if side[0].input < index and side[0].author not in collision.people]
+            if len(matches) > 1:
+                name = self.plan.inputs[index].author
+                matches = [i for i in matches if sharers(sides[i][0].author, [name]) is not None]
+            if len(matches) == 1:
+                owners[matches[0]].add(index)
+        return owners
+
     def apply_collision(self, collision):
         para = self.paras[collision.para_key]
         span_text = para.text[collision.start:collision.end]
         rows = collision_versions(collision, para.text)
         authors, versions = [r[0] for r in rows], [r[1] for r in rows]
-        inputs, sides = collision_owners(collision), collision_sides(collision)
+        sides = collision_sides(collision)
+        owners = self._side_owners(collision, sides)
         element = self.elements[collision.para_key]
         paragraph = _Paragraph(element)
         # Made before anything is struck out.
         wordings = [self._reworded(para, element, side) if version else None for side, version in zip(sides, versions)]
         whole_clause = self._can_stand_apart(collision, element, versions)
-        self.owning = set(inputs)
+        self.owning = set(collision.inputs) or set().union(*owners)
         placed, new = [], []
         # Nobody wants the clause: no empty line or number should be left.
         unwanted = all(isinstance(m, ParaDelete) for m in collision.members)
@@ -842,10 +867,10 @@ class _Writer:
             self._mark_paragraph(element, "del", collision_deleter(rows))
         elif collision.start != collision.end:
             placed = self._delete(paragraph.runs_between(collision.start, collision.end), collision_deleter(rows), collision.members[0].date)
-        for owner, author, version, wording in zip(inputs, authors, versions, wordings):
+        for people, author, version, wording in zip(owners, authors, versions, wordings):
             if not version:
                 continue
-            self.owning = {owner}
+            self.owning = people
             if whole_clause:
                 (new[-1] if new else element).addnext(wording)
                 new.append(self._as_inserted(wording, author))
@@ -969,14 +994,13 @@ class _Writer:
             element.insert(0, etree.Element(W + "pPr"))
         self._track_runs(element, author)
         self._mark_paragraph(element, "ins", author)
-        for name in (f"{{{W14_NS}}}paraId", f"{{{W14_NS}}}textId"):
-            element.attrib.pop(name, None)  # these belong to the paragraph it was copied from
+        etree.strip_attributes(element, W14 + "paraId", W14 + "textId")
         return element
 
-    def _track_runs(self, paragraph, author):
-        for run in list(paragraph.iter(W + "r")):
+    def _track_runs(self, element, author, *, note_ref=None):
+        for run in list(element.iter(W + "r")):
             who = run.attrib.pop(BY, None)
-            if run.getparent().tag in REVISIONS:
+            if run.getparent().tag in REVISIONS or note_ref and run.find(note_ref) is not None:
                 continue
             # A clause several people added is in all their names: rejecting one of them must not take out what the others wrote.
             wrapper = self._revision("ins", who if who and len(self.owning) == 1 and sharers(author, [who]) is None else author)
@@ -1050,14 +1074,18 @@ class _Writer:
             self.next_revision += 1
         return out
 
-    def _fresh_ids(self, element):
+    def _fresh_ids(self, element, *, fallback=False):
         """What comes in from a copy brings the copy's numbers, which this file or another copy may use too."""
-        for paragraph in element.iter(W + "p"):
-            for name in (f"{{{W14_NS}}}paraId", f"{{{W14_NS}}}textId"):
-                paragraph.attrib.pop(name, None)
-        for node in element.iter(*CHANGE_MARKS):
-            node.set(W + "id", str(self.next_revision))
-            self.next_revision += 1
+        etree.strip_attributes(element, W14 + "paraId", W14 + "textId")
+        for node in element.iter(*CHANGE_MARKS, *REVISIONS):
+            self._renumber(node, keep_owners=fallback)
+
+    def _renumber(self, node, *, keep_owners):
+        number = node.get(W + "id")
+        if keep_owners and number in self.owners:
+            self.owners[str(self.next_revision)] = self.owners[number]
+        node.set(W + "id", str(self.next_revision))
+        self.next_revision += 1
 
     def _clean_inserted(self, element, item):
         """A copy's paragraph, row or table, ready to insert: its own revisions accepted, its links and footnotes brought along."""
@@ -1074,8 +1102,6 @@ class _Writer:
             if numbering is not None and not self._has_numbering(numbering.get(W + "val")):
                 properties = paragraph.find(W + "pPr")
                 properties.remove(properties.find(W + "numPr"))
-            for name in (f"{{{W14_NS}}}paraId", f"{{{W14_NS}}}textId"):
-                paragraph.attrib.pop(name, None)  # these belong to the copy, where another person's new paragraph may have them too
             self._track_runs(paragraph, item.author)
             self._mark_paragraph(paragraph, "ins", item.author)
         for row in [element] if element.tag == W + "tr" else list(element.iter(W + "tr")):
@@ -1095,14 +1121,15 @@ class _Writer:
 
     def mark_deleted_rows(self):
         """Mark a table row as deleted once every paragraph in it is."""
-        gone = [i for i in self.plan.placed if isinstance(i, ParaDelete) and i.row]
-        gone += [m for c in self.plan.collisions for m in c.members if isinstance(m, ParaDelete) and m.row]
-        by_element = {self.elements[i.para_key]: i for i in gone}
+        by_element = {self.elements[i.para_key]: (i, self.plan.made_by(i))
+                      for i in self.plan.placed if isinstance(i, ParaDelete) and i.row}
+        by_element.update({self.elements[m.para_key]: (m, set(c.inputs) or self.plan.made_by(m))
+                           for c in self.plan.collisions for m in c.members if isinstance(m, ParaDelete) and m.row})
         ours = set(self.elements.values())
-        for element, item in by_element.items():
+        for element, (item, owners) in by_element.items():
             rows = [r for r in element.iterancestors(W + "tr") if all(p in by_element for p in r.iter(W + "p") if p in ours)]
             if rows and rows[-1].find(f"{W}trPr/{W}del") is None:
-                self.owning = {item.input}
+                self.owning = owners
                 self._mark_row(rows[-1], "del", item.author, item.date)
 
     def _has_numbering(self, num_id):
@@ -1188,6 +1215,7 @@ class _Writer:
     def add_comments(self, point_ops):
         for item in sorted(self.plan.comments, key=lambda c: (c.input, c.ref.parent_id is not None, c.ref.id)):
             element = self._import_links(etree.fromstring(item.ref.element, parser=PARSER), item.ref.links, "word/comments.xml")
+            self._fresh_ids(element)
             parent = None
             if item.ref.parent_id is not None:
                 parent = self.new_comment_ids.get((item.input, item.ref.parent_id), (None, None))[1] \
@@ -1276,6 +1304,7 @@ class _Writer:
             twins = list(fallback.iter(W + "txbxContent"))
             if position < len(twins):
                 twins[position][:] = [deepcopy(c) for c in content]
+                self._fresh_ids(twins[position], fallback=True)
 
     def renumber_split_changes(self):
         """Splitting a run copies its formatting change, whoever made it. Give each copy its own number."""
@@ -1284,10 +1313,7 @@ class _Writer:
             for node in tree.getroot().iter(W + "rPrChange", W + "pPrChange"):
                 number = node.get(W + "id")
                 if number in seen:
-                    if number in self.owners:
-                        self.owners[str(self.next_revision)] = self.owners[number]
-                    node.set(W + "id", str(self.next_revision))
-                    self.next_revision += 1
+                    self._renumber(node, keep_owners=True)
                 seen.add(number)
 
     def save(self):
