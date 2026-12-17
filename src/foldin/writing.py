@@ -358,6 +358,14 @@ def _remember_inserters(element):
                 run.set(BY, mark.get(W + "author"))
 
 
+def _shared_end(a, b):
+    """How many characters ``a`` and ``b`` have in common at their ends."""
+    n = 0
+    while n < min(len(a), len(b)) and a[-1 - n] == b[-1 - n]:
+        n += 1
+    return n
+
+
 def _nearness(para_key, start, item):
     """How far a comment is from where a reply is: another clause is furthest."""
     return para_key != item.para_key, abs((start or 0) - item.start)
@@ -1252,10 +1260,12 @@ class _Writer:
 
     # Comments ---------------------------------------------------------
 
-    def _existing_para_id(self, parent_key, item):
-        """The comment a reply belongs to. Two places may hold the same comment, so the one where the reply is comes first."""
-        same = [c for c in self.view.comments if (c.author, normalize(c.text)[0]) == parent_key]
-        return next((c.para_id for c in sorted(same, key=lambda c: _nearness(c.para_key, c.start, item))), None)
+    def _parent_para_id(self, item):
+        """The comment a reply belongs to, in the file already or written in this merge. Two places may hold the same
+        comment, so the one where the reply is comes first."""
+        there = [(c.para_key, c.start, c.para_id) for c in self.view.comments if (c.author, normalize(c.text)[0]) == item.parent_key]
+        found = sorted([*self.written.get(item.parent_key, []), *there], key=lambda row: _nearness(row[0], row[1], item))
+        return found[0][2] if found else None
 
     def add_comments(self, point_ops):
         self.written = {}  # (author, words) -> [(clause, paraId)] of the comments this merge adds
@@ -1266,9 +1276,7 @@ class _Writer:
             parent = None
             if item.ref.parent_id is not None:
                 # Its comment may have come in another copy, written here a moment ago, or be in the file already.
-                written = sorted(self.written.get(item.parent_key, []), key=lambda row: _nearness(row[0], row[1], item))
-                parent = self.new_comment_ids.get((item.input, item.ref.parent_id), (None, None))[1] \
-                    or (written[0][2] if written else None) or self._existing_para_id(item.parent_key, item)
+                parent = self.new_comment_ids.get((item.input, item.ref.parent_id), (None, None))[1] or self._parent_para_id(item)
             comment_id, para_id = self._add_comment(element, parent_para_id=parent)
             self.written.setdefault((item.ref.author, normalize(item.ref.text)[0]), []).append((item.para_key, item.start, para_id))
             self.new_comment_ids[(item.input, item.ref.id)] = (comment_id, para_id)
@@ -1297,7 +1305,8 @@ class _Writer:
                 paragraph.split_at(item.start + moved)
                 paragraph.place_after_offset(item.start + moved, [start, end, reference])
                 continue
-            at = min(found, key=lambda k: abs(k - item.start - moved))
+            # The same words may be there more than once: the ones with what the copy has before them, then the nearest.
+            at = min(found, key=lambda k: (-_shared_end(text[:k], item.words_after), abs(k - item.start - moved)))
             # The comment may be on some of the new words only: its ends go among them, and its mark after them all.
             paragraph.place_after_offset(at + len(item.new_words), [reference])
             paragraph.place_after_offset(at + len(item.new_words), [end], in_revision=True)

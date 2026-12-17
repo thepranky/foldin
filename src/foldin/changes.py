@@ -213,6 +213,8 @@ class NewComment:
     parent_key: tuple | None = None
     # The words it is on, when they are all new in the copy: they are only there once the edits are written.
     new_words: str = ""
+    # What comes just before those words in the copy, to tell them from the same words elsewhere.
+    words_after: str = ""
 
 
 @dataclass(frozen=True)
@@ -823,6 +825,55 @@ def _slid(opcodes, a, b, doubtful=None):
     return [tuple(op) for op in ops if op[1] != op[2] or op[3] != op[4]]
 
 
+def _anchored(a, b):
+    """Opcodes that turn ``a`` into ``b``, keeping lines found exactly once on each side in place first.
+
+    A line such as "Branch: Leeds" names the part it is in: when a like part is taken out before it and another
+    added after, it lines up with itself, not with the line of the part before it.
+    """
+    plain = SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    count_a, count_b = Counter(a), Counter(b)
+    at_b = {line: j for j, line in enumerate(b) if count_b[line] == 1}
+    pairs = [(i, at_b[line]) for i, line in enumerate(a) if count_a[line] == 1 and line in at_b]
+    # Only a line that the plain line-up pairs one for one with another line, rewritten, on both sides needs it: one
+    # moved is left to the moves.
+    lined = [op for op in plain if op[0] == "replace" and op[2] - op[1] == op[4] - op[3]]
+    in_a = {i for _, i1, i2, _, _ in lined for i in range(i1, i2)}
+    in_b = {j for _, _, _, j1, j2 in lined for j in range(j1, j2)}
+    if not any(i in in_a and j in in_b for i, j in pairs):  # on both sides, each paired with another line
+        return plain
+    # The longest run of them in the same order on both sides.
+    tails, links, back = [], [], [None] * len(pairs)
+    for n, (_, j) in enumerate(pairs):
+        k = bisect_left(tails, j)
+        back[n] = links[k - 1] if k else None
+        if k == len(tails):
+            tails.append(j)
+            links.append(n)
+        else:
+            tails[k], links[k] = j, n
+    anchors, n = [], links[-1] if links else None
+    while n is not None:
+        anchors.append(pairs[n])
+        n = back[n]
+    ops, i, j = [], 0, 0
+    for ai, bj in [*reversed(anchors), (len(a), len(b))]:
+        for tag, i1, i2, j1, j2 in SequenceMatcher(None, a[i:ai], b[j:bj], autojunk=False).get_opcodes():
+            ops.append([tag, i + i1, i + i2, j + j1, j + j2])
+        if ai < len(a):
+            ops.append(["equal", ai, ai + 1, bj, bj + 1])
+        i, j = ai + 1, bj + 1
+    merged = []
+    for op in ops:
+        if op[1] == op[2] and op[3] == op[4]:
+            continue
+        if merged and merged[-1][0] == op[0] == "equal":
+            merged[-1][2], merged[-1][4] = op[2], op[4]
+        else:
+            merged.append(op)
+    return [tuple(op) for op in merged]
+
+
 def align(base_paras, copy_paras, doubtful=None):
     """Yield ("pair", b, c) / ("delete", b, None) / ("insert", after_base_or_None, c) in document order."""
     nb = [normalize(p.text)[0] for p in base_paras]
@@ -834,7 +885,7 @@ def align(base_paras, copy_paras, doubtful=None):
     # A moved clause still reads like the old one, but its old place is the one that was struck out.
     places = [f"\0{position}" if getattr(p, "moved_here", False) else out(p, text) for position, (p, text) in enumerate(zip(copy_paras, nc))]
     unsure = (set(), set())
-    for tag, i1, i2, j1, j2 in _slid(SequenceMatcher(None, olds, places, autojunk=False).get_opcodes(), olds, places, unsure):
+    for tag, i1, i2, j1, j2 in _slid(_anchored(olds, places), olds, places, unsure):
         if tag == "equal":
             for offset in range(i2 - i1):
                 if doubtful is not None and (i1 + offset in unsure[0] or j1 + offset in unsure[1]):
@@ -1052,18 +1103,20 @@ def _within_word(old_text, copy, start, end, cs, ce, spans):
     def untracked(a, b):
         return all(copy.inserted_by[k] is None for k in range(a, b))
 
-    shorter = min(len(old), len(new))
-    head = next((k for k in range(shorter) if old[k] != new[k]), shorter)
-    tail = next((k for k in range(shorter - head) if old[-1 - k] != new[-1 - k]), shorter - head)
-    if not spans and len(new) > len(old) and head + tail == len(old):
-        # Characters put in, at the start, the end or between: all of them tracked, the rest not.
-        at = cs + head
-        if untracked(cs, at) and untracked(ce - tail, ce) and all(copy.inserted_by[k] is not None for k in range(at, ce - tail)):
-            return start + head, start + head, at, ce - tail
-    if spans and len(old) > len(new) and head + tail == len(new) and untracked(cs, ce):
-        # Characters struck out with tracking, wherever they were in the word.
-        if old[head:len(old) - tail] == "".join(s.text for s in spans):
-            return start + head, end - tail, cs + head, cs + head
+    grown = len(new) - len(old)
+    if not spans and grown > 0:
+        # Characters put in, at the start, the end or between: all of them tracked, the rest not. Where they went
+        # is where the tracking says, "paid" to "prepaid" being "pre" at the start, not "rep" after the "p".
+        for k in range(len(old) + 1):
+            if old[:k] == new[:k] and old[k:] == new[k + grown:] and untracked(cs, cs + k) and untracked(cs + k + grown, ce) \
+                    and all(copy.inserted_by[n] is not None for n in range(cs + k, cs + k + grown)):
+                return start + k, start + k, cs + k, cs + k + grown
+    struck = "".join(s.text for s in spans)
+    if spans and len(old) - len(new) == len(struck) and untracked(cs, ce):
+        # Characters struck out with tracking, where the tracking says they were.
+        k = spans[0].offset - cs
+        if 0 <= k <= len(new) and old[:k] == new[:k] and old[k:k + len(struck)] == struck and old[k + len(struck):] == new[k:]:
+            return start + k, start + k + len(struck), cs + k, cs + k
     return start, end, cs, ce
 
 
@@ -1214,6 +1267,13 @@ def styles_on_words(element):
         run = style.getparent().getparent()
         if style.tag == W + "pStyle" or run.find(W + "t") is not None:
             yield style
+
+
+def missing_styles(item, view):
+    """The styles a new clause is in that ``view`` doesn't have."""
+    package = _details_of(view)[0]
+    styles = [s.get(W + "val") for s in styles_on_words(etree.fromstring(item.source_xml))]
+    return list(dict.fromkeys(s for s in styles if not package.has_style(s)))
 
 
 def _details_of(view):
@@ -1714,8 +1774,10 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
         if pairing is not None:
             start = pairing.base_position(comment.start)
             end = max(start, pairing.base_position(comment.end, end=True))
-            words = copy_paras[comment.para_key].text[comment.start:comment.end] if start == end and comment.start < comment.end else ""
-            out.append(NewComment(input, pairing.base.story, pairing.base.key, start, end, comment, parent_key, words))
+            text = copy_paras[comment.para_key].text
+            words = text[comment.start:comment.end] if start == end and comment.start < comment.end else ""
+            out.append(NewComment(input, pairing.base.story, pairing.base.key, start, end, comment, parent_key, words,
+                                  text[max(0, comment.start - 40):comment.start] if words else ""))
             continue
         if comment.para_key in struck_at:  # on a clause this person took out: people say why
             para = base_paras[struck_at[comment.para_key]]

@@ -76,6 +76,17 @@ class CommandLineTests(TestCase):
         self.assertNotEqual(code, 2, err.getvalue())
         self.assertEqual(json.loads(out.getvalue())["inputs"][0]["base_version_id"], "v2.docx")
 
+    def test_changes_say_a_new_clause_has_a_style_the_base_lacks(self):
+        from tests.fixtures import P, docx
+
+        (self.root / "terms.docx").write_bytes(docx(P("Supply terms.")))
+        (self.root / "anne.docx").write_bytes(docx(P("Supply terms."), P("Local delivery", style="DeliveryTitle")))
+        out = io.StringIO()
+        with contextlib.chdir(self.root), contextlib.redirect_stdout(out):
+            main(["changes", "terms.docx", "anne.docx"])
+        (row,) = json.loads(out.getvalue())["changes"]
+        self.assertIn('"DeliveryTitle"', row.get("detail", ""))
+
     def test_an_answer_about_an_unknown_file_is_refused(self):
         for answer in ("other.docx=v2.docx", "copy.docx=v9.docx", "copy.docx"):
             code, _, err = self.run_it("--base", answer)

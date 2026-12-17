@@ -38,17 +38,32 @@ def _paragraphs(view):
 
 
 def _matched(a, b):
+    """(words the two have in common, and of those the ones in the same order).
+
+    Too long to compare exactly, the words are counted, and for their order the pairs of neighbouring words: words in
+    another order ("day 80 night 40" for "day 40 night 80") are the same words, but not in the same order.
+    """
     if len(a) * len(b) > EXACT_LIMIT:
-        return sum((Counter(a) & Counter(b)).values())
-    return sum(block.size for block in SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+        words = sum((Counter(a) & Counter(b)).values())
+        return words, min(words, sum((Counter(zip(a, a[1:])) & Counter(zip(b, b[1:]))).values()) + 1)
+    same = sum(block.size for block in SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+    return same, same
 
 
 def _words(text):
     return [t for t in tokens(text) if not t.isspace()]
 
 
-def distance(a, b):
-    """(tokens that differ, total tokens) between two documents given as lists of normalized paragraphs."""
+def _shares_a_word(a, b):
+    def words(paragraphs):
+        return {t for p in paragraphs for t in tokens(p) if any(c.isalpha() for c in t)}
+    mine, theirs = words(a), words(b)
+    return bool(mine & theirs) or not mine or not theirs
+
+
+def distance(a, b, *, ordered=False):
+    """(tokens that differ, total tokens) between two documents given as lists of normalized paragraphs; ``ordered``
+    counts words out of order as differing too."""
     differ, total = 0, 0
     # In a long document, lines found all over it (a price in every row) only slow the line-up, so they don't lead it.
     for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b).get_opcodes():
@@ -56,7 +71,7 @@ def distance(a, b):
         ta, tb = _words(" ".join(a[i1:i2])), _words(" ".join(b[j1:j2]))
         total += len(ta) + len(tb)
         if tag != "equal":
-            differ += len(ta) + len(tb) - 2 * _matched(ta, tb)
+            differ += len(ta) + len(tb) - 2 * _matched(ta, tb)[ordered]
     return differ, total
 
 
@@ -71,20 +86,24 @@ def match_base(copy, versions) -> BaseMatch:
             same.append((version_id, 1.0))
             continue
         differ, total = distance(target, paragraphs)
-        rows.append((version_id, differ, round(1 - differ / total, 4) if total else 0.0))
+        if not _shares_a_word(target, paragraphs):
+            differ = total  # punctuation in common is no likeness
+        rows.append((version_id, differ, round(1 - differ / total, 4) if total else 0.0, None))
     if len(same) > 1:  # versions with the same words differ in links or formatting, which words can't tell apart
         return BaseMatch("ambiguous", None, same)
     if same:
         return BaseMatch("match", same[0][0], same)
-    rows.sort(key=lambda row: row[1])
-    candidates = [(version_id, similarity) for version_id, _, similarity in rows]
+    # Two versions as near by their words: the one with them in the same order is nearer.
+    rows = [(v, d, s, distance(target, texts[v], ordered=True)[0] if sum(r[1] == d for r in rows) > 1 else 0) for v, d, s, _ in rows]
+    rows.sort(key=lambda row: row[1:4:2])
+    candidates = [(version_id, similarity) for version_id, _, similarity, _ in rows]
     if not rows or rows[0][2] < UNRELATED_BELOW:
         return BaseMatch("unrelated", None, candidates)
-    twins = [(v, s) for v, _, s in rows[1:] if texts[v] == texts[rows[0][0]]]
+    twins = [(v, s) for v, _, s, _ in rows[1:] if texts[v] == texts[rows[0][0]]]
     if twins:  # the closest version has the same words as another
         return BaseMatch("ambiguous", None, [candidates[0], *twins])
     if len(rows) > 1:
         between = distance(texts[rows[0][0]], texts[rows[1][0]])[0]
-        if rows[1][1] - rows[0][1] < CLOSE_CALL_SHARE * between:
+        if rows[1][1] - rows[0][1] < CLOSE_CALL_SHARE * between and rows[1][3] == rows[0][3]:
             return BaseMatch("ambiguous", None, candidates[:2])
     return BaseMatch("match", rows[0][0], candidates)

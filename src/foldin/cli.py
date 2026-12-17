@@ -23,6 +23,7 @@ from foldin.changes import (
     ParaInsert,
     Unsupported,
     changes_for,
+    missing_styles,
     unplaced_change,
 )
 from foldin.errors import MergeError
@@ -107,9 +108,13 @@ def _changes(args):
     author = args.author or args.copy.stem
     found = changes_for(0, base, _read(args.copy.read_bytes(), args.copy.name), author=author, signed=args.signed)
     paras = {p.key: p.text for story in base.stories.values() for p in story.paras}
-    rows = [_row(item, paras) for item in [*found.edits, *found.others, *found.comments, *found.unsupported]]
-    for row in rows:
+    items = [*found.edits, *found.others, *found.comments, *found.unsupported]
+    rows = [_row(item, paras) for item in items]
+    for item, row in zip(items, rows):
         row["author"] = row["author"] or author
+        missing = missing_styles(item, base) if isinstance(item, ParaInsert) else []
+        if missing:
+            row["detail"] = "the base has no style " + ", ".join(f'"{name}"' for name in missing) + ": the words go in without it"
     print(json.dumps({"changes": rows, "ignored": found.ignored}, indent=2, ensure_ascii=False))
     return 0
 

@@ -111,12 +111,18 @@ def _map(base, current):
     return pairings, before, names, added
 
 
+def _ends_alike(a, b, enough=8):
+    """Whether ``a`` and ``b`` end with the same few characters: words that come after the same words."""
+    want = min(enough, len(b))
+    return a[len(a) - want:] == b[len(b) - want:] if want else not a.strip()[-1:].isalnum()
+
+
 def _in_struck_row(current, story, key):
-    """Whether the clause is in a table row that the current version deletes with tracking."""
+    """Whether the clause is in a table row that the current version deletes with tracking, or in a table in one."""
     view = current.stories[story]
     para = next((p for p in view.paras if p.key == key), None)
-    row = next(para.element(view).iterancestors(W + "tr"), None) if para is not None else None
-    return row is not None and row.find(f"{W}trPr/{W}del") is not None
+    rows = para.element(view).iterancestors(W + "tr") if para is not None else ()
+    return any(row.find(f"{W}trPr/{W}del") is not None for row in rows)  # a table in a cell goes out with its row
 
 
 def _regions(pairing):
@@ -676,15 +682,25 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                                      "paragraph removed since"))
     there = {(c.para_key, c.start, c.end, c.author, normalize(c.text)[0]) for c in current.comments}
     # A comment on words the current version has added too: it is there if it is on those words.
-    on_words = {(c.para_key, current_paras[c.para_key].text[c.start:c.end], c.author, normalize(c.text)[0])
-                for c in current.comments if c.para_key in current_paras and c.start < c.end}
+    on_words = {}
+    for c in current.comments:
+        if c.para_key in current_paras and c.start < c.end:
+            on_words.setdefault((c.para_key, current_paras[c.para_key].text[c.start:c.end], c.author, normalize(c.text)[0]), []).append(c)
     for comment in changes.comments:
         pairing = pairings.get(comment.para_key)
+        if pairing is not None and pairing.doubtful:
+            out.unplaced.append(Unplaced(changes.input, comment.ref.author, pairing.base.story, None, comment.ref.text,
+                                         f"Comment by {comment.ref.author}", "the clause reads like others nearby, so where it is now is unclear"))
+            continue
         if pairing is not None:
             start = pairing.base_position(comment.start)
             end = max(start, pairing.base_position(comment.end, end=True))
             said = (comment.ref.author, normalize(comment.ref.text)[0])
-            if (pairing.base.key, start, end, *said) in there or comment.new_words and (pairing.base.key, comment.new_words, *said) in on_words:
+            # The current version's comment on those words, where they go in: not the same words elsewhere.
+            same_words = on_words.get((pairing.base.key, comment.new_words, *said), []) if comment.new_words else []
+            text = current_paras[pairing.base.key].text if same_words else ""
+            same_words = [c for c in same_words if _ends_alike(text[:c.start], comment.words_after)]
+            if (pairing.base.key, start, end, *said) in there or same_words:
                 out.duplicates += 1  # the current version already has this comment here
                 continue
             out.comments.append(replace(comment, para_key=pairing.base.key, start=start, end=end))

@@ -5,9 +5,6 @@ from __future__ import annotations
 import re
 from bisect import bisect_right
 from dataclasses import dataclass, field, replace
-from difflib import SequenceMatcher
-
-from lxml import etree
 
 from foldin.changes import (
     PLAIN,
@@ -21,19 +18,18 @@ from foldin.changes import (
     ParaDelete,
     ParaInsert,
     Unplaced,
-    _details_of,
     _reads,
     apply_edits,
     collision_sides,
     collision_versions,
     joined_names,
     lost_in_clash,
+    missing_styles,
     near,
     nearest,
     normalize,
     note_layout,
     para_index,
-    styles_on_words,
     unplaced_change,
 )
 from foldin.formatting import Setting, appearance, describe
@@ -151,19 +147,23 @@ def _moved_word_for_word(changes, para):
                  plain and _reads(i.text)[0] == plain and para_index(i.after_key) not in {para.index, para.index - 1}), None)
 
 
-ROW_ALIKE = 0.6
-
-
 def _row_moved_to(changes, row, text):
-    """Where a copy puts a table row it took out: a new row with the same cells, or much the same words in them."""
+    """Where a copy puts a table row it took out: a new row with the same cells, or with the same name in its first
+    cell (moved and repriced), or with all but one of three or more cells the same."""
     rows = [(i, normalize(i.text)[0]) for i in changes if isinstance(i, ParaInsert) and i.kind == "row" and i.after_key != row]
     same = next((i for i, words in rows if words == text), None)
     if same is not None:
         return same
-    cells = text.count(" | ")
-    alike = [(SequenceMatcher(None, words, text, autojunk=False).ratio(), i) for i, words in rows if words.count(" | ") == cells]
-    best = max(alike, default=None, key=lambda found: found[0])
-    return best[1] if best is not None and best[0] >= ROW_ALIKE else None
+    cells = text.split(" | ")
+
+    def alike(words):
+        theirs = words.split(" | ")
+        if len(theirs) != len(cells) or len(cells) < 2:
+            return False
+        differ = sum(a != b for a, b in zip(cells, theirs))
+        return cells[0].strip() and cells[0] == theirs[0] or len(cells) >= 3 and differ <= 1
+
+    return next((i for i, words in rows if alike(words)), None)
 
 
 def _moves(item, people, by_input, paras):
@@ -171,9 +171,9 @@ def _moves(item, people, by_input, paras):
     words = len(paras[item.para_key].text.split())
     if words >= SENTENCE_WORDS:
         return True
-    # A one-word label counts as moved only when everybody put it somewhere: taking it out is no move.
-    word_for_word = (_moved_word_for_word(by_input[m.input].edits, paras[m.para_key]) for m in people)
-    return (any if words > 1 else all)(word_for_word)
+    # A one-word label counts as moved only when two people at least put it somewhere: taking it out is no move.
+    moved = sum(1 for m in people if _moved_word_for_word(by_input[m.input].edits, paras[m.para_key]))
+    return moved >= (1 if words > 1 else 2)
 
 
 def _split_moves(placed, changesets, shared_by, paras):
@@ -492,7 +492,8 @@ def _once(comments, inputs):
     for index in dict.fromkeys(c.input for c in comments):
         here = {}
         for comment in [c for c in comments if c.input == index]:
-            key = (comment.story, comment.para_key, comment.start, comment.end, comment.new_words, comment.ref.author, normalize(comment.ref.text)[0],
+            key = (comment.story, comment.para_key, comment.start, comment.end, comment.new_words, comment.words_after, comment.ref.author,
+                   normalize(comment.ref.text)[0],
                    comment.parent_key)
             here[key] = here.get(key, 0) + 1
             if here[key] > kept.get(key, 0):
@@ -534,11 +535,9 @@ def plan(current, changesets, inputs) -> MergePlan:
         unplaced.extend(Unplaced(u.input, author, u.story, u.para_key, u.wording, u.description, u.detail) for u in changes.unsupported)
 
     # A new clause in a style the current version doesn't have goes in without it, and says so.
-    package = _details_of(current)[0]
     for item in edits:
         if isinstance(item, ParaInsert):
-            styles = [s.get(W + "val") for s in styles_on_words(etree.fromstring(item.source_xml))]
-            for name in dict.fromkeys(s for s in styles if not package.has_style(s)):
+            for name in missing_styles(item, current):
                 unplaced.append(Unplaced(item.input, item.author, item.story, item.after_key, item.text, f"Formatting change by {item.author}",
                                          f'the current version has no style "{name}"'))
     for items in kept_rows:
