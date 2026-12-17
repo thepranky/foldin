@@ -91,11 +91,12 @@ def blocks(story, skip=()):
     return _blocks(story.root, paras)
 
 
-def _paragraph_steps(base, copy, previous, in_cell):
+def _paragraph_steps(base, copy, previous, in_cell, following=None):
     """Line up two runs of blocks that share no table. ``previous`` is the base paragraph before them."""
     from foldin.changes import align
 
-    first = next(iter(_flat(base)), None)
+    # First in a cell that begins with a table: before that table, whose first line is the nearest to go by.
+    first = next(iter(_flat(base)), None) or following
 
     def insertion(action, after, item):
         if after is None:
@@ -176,7 +177,7 @@ def _steps(base, copy, previous, in_cell):
     for b, c in [*pairs, (None, None)]:
         end_i = next((k for k, x in enumerate(base) if x is b), len(base))
         end_j = next((k for k, x in enumerate(copy) if x is c), len(copy))
-        out.extend(_paragraph_steps(base[i:end_i], copy[j:end_j], previous, in_cell))
+        out.extend(_paragraph_steps(base[i:end_i], copy[j:end_j], previous, in_cell, b.paras[0] if b is not None and b.paras else None))
         if b is not None:
             out.extend(_table_steps(b, c))
             previous = b.paras[-1] if b.paras else previous

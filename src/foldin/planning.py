@@ -85,7 +85,7 @@ def _identity(item):
     if isinstance(item, Layout):
         return ("layout", item.story, item.para_key, tuple((s.name, s.new) for s in item.settings))
     if isinstance(item, NoteInsert):
-        return ("note", item.story, item.para_key, item.offset, normalize(item.note.text)[0], note_layout(item.note.xml), item.nth)
+        return ("note", item.story, item.para_key, item.offset, item.note.kind, normalize(item.note.text)[0], note_layout(item.note.xml), item.nth)
     if isinstance(item, NoteDelete):
         return ("no note", item.note_story)
     if isinstance(item, ParaDelete):
@@ -404,6 +404,31 @@ def differences(first, second):
         if how:
             out.append(Unplaced(second.input, second.author, second.story, getattr(second, "para_key", None) or getattr(second, "after_key", None),
                                 note.text, f"{how} by {second.author}", detail))
+    if isinstance(first, Edit) and not first.relink:
+        # The same new words with their notes elsewhere in them, or of another kind: say which.
+        def where(item):
+            return [(at, note.kind, normalize(note.text)[0]) for at, note in item.notes if not isinstance(note, str)]
+        ours, others = where(first), where(second)
+        for (at, kind, words), (_, note) in zip(others, second.notes):
+            if (at, kind, words) in ours:
+                ours.remove((at, kind, words))
+            elif any(w == words for _, _, w in ours):
+                out.append(Unplaced(second.input, second.author, second.story, second.para_key, note.text, f"Note change by {second.author}",
+                                    f'a {kind} after "{second.text[:at][-40:]}"'))
+        for at, kind, words in ours:
+            if not any(w == words for _, _, w in others):
+                out.append(Unplaced(second.input, second.author, second.story, second.para_key, words,
+                                    f"{kind.capitalize()} left out by {second.author}", "the same new words came in another copy with this note"))
+    if isinstance(first, ParaInsert):
+        # A note the other copy of the clause has and this one doesn't: whoever left it out has a say too.
+        theirs = [seen(n)[1:] for n in second.notes]
+        for note, words, shape in map(seen, first.notes):
+            if (words, shape) in theirs:
+                theirs.remove((words, shape))
+            elif words not in [w for w, _ in theirs]:
+                out.append(Unplaced(second.input, second.author, second.story, getattr(second, "para_key", None) or getattr(second, "after_key", None),
+                                    note.text, f"{note.kind.capitalize()} left out by {second.author}",
+                                    "the same new clause came in another copy with this note"))
     return out
 
 
@@ -518,7 +543,7 @@ def _once(comments, inputs):
     for index in dict.fromkeys(c.input for c in comments):
         here = {}
         for comment in [c for c in comments if c.input == index]:
-            key = (comment.story, comment.para_key, comment.start, comment.end, comment.new_words, comment.words_after, comment.ref.author,
+            key = (comment.story, comment.para_key, comment.start, comment.end, comment.ends_in, comment.new_words, comment.words_after, comment.ref.author,
                    normalize(comment.ref.text)[0],
                    comment.parent_key)
             here[key] = here.get(key, 0) + 1

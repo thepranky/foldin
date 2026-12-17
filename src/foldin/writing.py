@@ -358,6 +358,23 @@ def _remember_inserters(element):
                 run.set(BY, mark.get(W + "author"))
 
 
+def _into_control(wrapper, control):
+    """New words written just outside the content control the copy has them in go inside it, at that end."""
+    def ours(node):
+        mark = node.find(f"{W}sdtPr/{W}id") if node is not None and node.tag == W + "sdt" else None
+        return mark is not None and mark.get(W + "val") == control
+
+    element = wrapper
+    while element.getparent() is not None and element.getparent().tag != W + "p":
+        if element.getparent().tag == W + "sdtContent":
+            return  # inside a control already
+        element = element.getparent()
+    if ours(element.getnext()) and element.getnext().find(W + "sdtContent") is not None:
+        element.getnext().find(W + "sdtContent").insert(0, element)
+    elif ours(element.getprevious()) and element.getprevious().find(W + "sdtContent") is not None:
+        element.getprevious().find(W + "sdtContent").append(element)
+
+
 def _first_inside(element):
     """The first block inside a content control or custom XML that starts with ``element``, or None."""
     while element is not None and etree.QName(element).localname in {*BLOCK_WRAPPERS, "sdt"}:
@@ -725,6 +742,8 @@ class _Writer:
         if edit.text:
             wrapper = self._insert(paragraph, edit.start, edit.text, edit.author, edit.date, self._source(edit.para_key, edit.start, edit.end), after=after,
                                    settings=edit.settings, link=edit.link, part=self.stories[edit.story].part, past_note=edit.past_note)
+            if edit.control is not None:
+                _into_control(wrapper, edit.control)
             for offset, note in reversed(edit.notes):
                 self._note_within(wrapper, offset, note, edit)
 
@@ -767,9 +786,10 @@ class _Writer:
             if _climb(run) is not run:
                 continue
             if any(c is not mark and c.tag != W + "rPr" for c in run):
-                _Paragraph._split_run(run, mark, 0)
-                run = run.getnext()
-                rest = [c for c in run if c.tag not in {*NOTES, W + "rPr"}]
+                if any(c.tag != W + "rPr" for c in mark.itersiblings(preceding=True)):
+                    _Paragraph._split_run(run, mark, 0)
+                    run = run.getnext()
+                rest = [c for c in run if c is not mark and c.tag != W + "rPr"]  # another note's number too
                 if rest:
                     _Paragraph._split_run(run, rest[0], 0)
             wrapper = self._revision("del", author, date)

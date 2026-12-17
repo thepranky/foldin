@@ -99,6 +99,31 @@ class CommandLineTests(TestCase):
         (row,) = [r for r in json.loads(out.getvalue())["changes"] if r["kind"] == "comment"]
         self.assertEqual(row["on"], "annual")
 
+    def test_changes_say_a_new_first_clause_goes_before_the_first(self):
+        from tests.fixtures import P, docx
+
+        (self.root / "terms.docx").write_bytes(docx(P("Supply terms."), P("Payment in advance.")))
+        (self.root / "anne.docx").write_bytes(docx(P("Draft for discussion."), P("Supply terms."), P("Payment in advance.")))
+        out = io.StringIO()
+        with contextlib.chdir(self.root), contextlib.redirect_stdout(out):
+            main(["changes", "terms.docx", "anne.docx"])
+        (row,) = json.loads(out.getvalue())["changes"]
+        self.assertEqual((row["place"], row["paragraph"]), ("before paragraph", "Supply terms."))
+
+    def test_changes_quote_every_clause_a_comment_runs_over(self):
+        from tests.fixtures import C, Comment, P, docx
+        from tests.test_final_review import cross_paragraph
+
+        (self.root / "terms.docx").write_bytes(docx(P("Seller shall insure all stock."), P("Buyer bears deductibles.")))
+        copy = cross_paragraph(docx(P(C(1, "Seller shall insure all stock.")), P(C(9, "Buyer bears"), " deductibles."),
+                                    comments=[Comment(1, "Lee", "Confirm scope.")]))
+        (self.root / "lee.docx").write_bytes(copy)
+        out = io.StringIO()
+        with contextlib.chdir(self.root), contextlib.redirect_stdout(out):
+            main(["changes", "terms.docx", "lee.docx"])
+        (row,) = [r for r in json.loads(out.getvalue())["changes"] if r["kind"] == "comment"]
+        self.assertEqual(row["on"], "Seller shall insure all stock.\nBuyer bears")
+
     def test_an_answer_about_an_unknown_file_is_refused(self):
         for answer in ("other.docx=v2.docx", "copy.docx=v9.docx", "copy.docx"):
             code, _, err = self.run_it("--base", answer)

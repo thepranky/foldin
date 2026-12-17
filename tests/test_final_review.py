@@ -60,6 +60,43 @@ class BaseChoice(unittest.TestCase):
         result = combine(("v1", sent), [MergeInput("anne.docx", returned, "Anne")], {}, when="2026-12-01T09:00:00Z")
         self.assertEqual(result.report["inputs"][0]["base_version_id"], "v1")
 
+    def test_a_copy_that_only_adds_a_long_schedule_is_a_copy(self):
+        from foldin import MergeInput, combine
+        from tests.fixtures import T
+
+        terms = [P("Annual premiums are payable on the first business day of each quarter."), P("The insurance schedule forms part of this agreement."),
+                 P("Supply agreement between Cedar Works and Amber Trading.")]
+        schedule = T([[f"Depot {i}", "Flood cover", f"GBP {5000 + 100 * i}"] for i in range(20)])
+        result = combine(("v1", docx(*terms)), [MergeInput("anne.docx", docx(*terms, P("Schedule A. Insurance"), schedule), "Anne")], {},
+                         when="2026-12-01T09:00:00Z")
+        self.assertEqual(result.report["inputs"][0]["base_version_id"], "v1")
+
+    def test_versions_whose_header_files_are_numbered_afresh_are_told_apart(self):
+        from foldin import MergeInput, combine
+
+        def sections(refs, days=30, swap=False):
+            import io
+            from zipfile import ZipFile
+
+            data = three_sections(refs)
+            with ZipFile(io.BytesIO(data)) as z:
+                parts = {n: z.read(n) for n in z.namelist()}
+            parts["word/document.xml"] = parts["word/document.xml"].replace(b"Ter", b"Notice is due in " + str(days).encode() + b" days. Ter")
+            if swap:  # the same headers, in each other's files
+                parts["word/header1.xml"], parts["word/header2.xml"] = parts["word/header2.xml"], parts["word/header1.xml"]
+                rels = parts["word/_rels/document.xml.rels"]
+                parts["word/_rels/document.xml.rels"] = rels.replace(b'Target="header1.xml"', b"@").replace(b'Target="header2.xml"', b'Target="header1.xml"').replace(b"@", b'Target="header2.xml"')
+            out = io.BytesIO()
+            with ZipFile(out, "w") as z:
+                for name, raw in parts.items():
+                    z.writestr(name, raw)
+            return out.getvalue()
+
+        old, now = sections(["A", "B", None]), sections(["B", "A", None])
+        result = combine(("now", now), [MergeInput("anne.docx", sections(["A", "B", None], 45, swap=True), "Anne")], {"old": old},
+                         when="2026-12-01T09:00:00Z")
+        self.assertEqual(result.report["inputs"][0]["base_version_id"], "old")
+
     def test_a_short_note_sharing_only_punctuation_is_no_copy(self):
         from foldin import MergeError
         with self.assertRaises(MergeError) as caught:
@@ -95,16 +132,26 @@ class TrackedInCopy(unittest.TestCase):
             (["5", ("del", "0", "Ben"), ("ins", "6", "Ben"), "0"], {"Ben": "500", "Cara": "560"}),
             ([("ins", "1", "Ben"), "500", ("ins", "0", "Cara")], {"Ben": "5000", "Cara": "1500"}),
             (["50", ("del", "0", "Ben"), ("ins", "5", "Cara")], {"Ben": "5005", "Cara": "50"}),
+            ([("del", "5", "Ben"), ("ins", "8", "Ben"), ("del", "00", "Cara"), ("ins", "25", "Cara")], {"Ben": "525", "Cara": "800"}),
+            ([("del", "GBP ", "Ben"), ("ins", "EUR ", "Ben"), ("del", "500", "Cara"), ("ins", "900", "Cara")], {"Ben": "GBP 900", "Cara": "EUR 500"}),
         ]
         for pieces, rejected in cases:
             parts = [p if isinstance(p, str) else (Ins if p[0] == "ins" else Del)(p[1], p[2]) for p in pieces]
             old = "".join(p if isinstance(p, str) else p[1] for p in pieces if isinstance(p, str) or p[0] == "del")
             new = "".join(p if isinstance(p, str) else p[1] for p in pieces if isinstance(p, str) or p[0] == "ins")
             with self.subTest(new):
-                result = merge(paragraph(f"The cap is GBP {old} per contract."), paragraph("The cap is GBP ", *parts, " per contract."))
-                self.assertEqual(reject(result.docx, "Anne"), [f"The cap is GBP {new} per contract."])
+                lead = "The cap is " if old.startswith("GBP") else "The cap is GBP "
+                result = merge(paragraph(f"{lead}{old} per contract."), paragraph(lead, *parts, " per contract."))
+                self.assertEqual(reject(result.docx, "Anne"), [f"{lead}{new} per contract."])
                 for who, figure in rejected.items():
-                    self.assertEqual(reject(result.docx, who), [f"The cap is GBP {figure} per contract."])
+                    self.assertEqual(reject(result.docx, who), [f"{lead}{figure} per contract."])
+
+    def test_a_deletion_beside_an_insertion_the_base_has_pending_is_the_copys(self):
+        current = paragraph("The policy covers ", Ins("accidental ", "Ben"), "flood damage.")
+        copy = paragraph("The policy covers ", Ins("accidental ", "Ben"), "damage.")
+        result = merge(current, copy)
+        self.assertEqual(reject(result.docx, "Anne"), ["The policy covers accidental flood damage."])
+        self.assertEqual(reject(result.docx, "Ben"), ["The policy covers damage."])
 
     def test_tracked_characters_go_where_the_tracking_puts_them(self):
         for before, added, after in [("", "pre", "paid"), ("45", "5", "0"), ("7", "78", "75")]:
@@ -207,7 +254,10 @@ def three_sections(refs):
     data = docx(P("Terms."), P("Schedule A."), P("Schedule B."), header="Private draft")
     with ZipFile(io.BytesIO(data)) as z:
         parts = {n: z.read(n) for n in z.namelist()}
-    parts["word/header2.xml"] = parts["word/header1.xml"].replace(b"Private draft", b"Public extract")
+    import re
+
+    texts = iter([b"Public extract"])  # the fixture splits words into runs: the first holds the words, the rest none
+    parts["word/header2.xml"] = re.sub(rb"(<w:t[^>]*>)[^<]*(</w:t>)", lambda m: m[1] + next(texts, b"") + m[2], parts["word/header1.xml"])
     parts["word/_rels/document.xml.rels"] = parts["word/_rels/document.xml.rels"].replace(b"</Relationships>",
         b'<Relationship Id="rIdHeader2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/></Relationships>')
     parts["[Content_Types].xml"] = parts["[Content_Types].xml"].replace(
@@ -655,6 +705,33 @@ class CommentRanges(unittest.TestCase):
         self.assertEqual(ranges(merge(current, copy).docx), ["costs"])
 
 
+def clauses(end=None, extra=False):
+    """Three clauses, a fourth new one with ``extra``, and Lee's comment from the first to clause ``end``."""
+    from tests.fixtures import C, Comment
+
+    words = ["Seller shall insure all stock.", "Provide annual certificates.", "Buyer bears deductibles.", *(["Notify the insurer."] if extra else [])]
+    if end is None:
+        return docx(*map(P, words))
+    parts = [P(C(1, words[0])), *(P(C(9, w)) if n == end - 1 else P(w) for n, w in enumerate(words[1:], 1))]
+    return cross_paragraph(docx(*parts, comments=[Comment(1, "Lee", "Confirm scope.")]))
+
+
+class LongRanges(unittest.TestCase):
+    def test_ranges_from_one_place_to_different_clauses_are_two_comments(self):
+        self.assertEqual(ranges(merge(clauses(), clauses(2), clauses(3)).docx),
+                         ["Seller shall insure all stock.Provide annual certificates.",
+                          "Seller shall insure all stock.Provide annual certificates.Buyer bears deductibles."])
+
+    def test_a_range_running_on_to_another_clause_is_reported(self):
+        result = merge(clauses(2), clauses(3))
+        self.assertEqual([u["reason"] for u in result.report["unplaced"]], ["Comment anchor change by Anne"])
+
+    def test_a_range_running_into_a_new_clause_is_reported(self):
+        result = merge(clauses(), clauses(4, extra=True))
+        self.assertEqual([u["reason"] for u in result.report["unplaced"]], ["Comment range change by Anne"])
+        self.assertIn("Seller shall insure all stock.Provide annual certificates.Buyer bears deductibles.", ranges(result.docx))
+
+
 class Comments(unittest.TestCase):
     def test_the_same_comment_on_two_places_is_kept_on_both(self):
         result = several(timing(), timing(on=0), timing(on=1))
@@ -747,6 +824,19 @@ class Comments(unittest.TestCase):
         view = read_docx(merge(out.getvalue(), timing(on=0, reply=True)).docx)
         by_id = {c.id: c for c in view.comments}
         self.assertEqual([by_id[c.parent_id].text for c in view.comments if c.parent_id is not None], ["Confirm timing."])
+
+    def test_a_reply_to_a_question_removed_since_is_reported(self):
+        from foldin import MergeInput, combine
+        from tests.fixtures import C, Comment
+
+        def asked(on=(1, 3), reply=False):
+            comments = [Comment(n, "Lee", "Confirm timing.") for n in on] + ([Comment(5, "Ben", "Confirmed.", parent=1)] if reply else [])
+            return docx(P("Terms."), P("Allow ", C(1, "30") if 1 in on else "30", " days for approval and ", C(3, "90") if 3 in on else "90", " days."),
+                        comments=comments)
+
+        result = combine(("now", asked((3,), False)), [MergeInput("ben.docx", asked((1, 3), True), "Ben", "old")], {"old": asked((1, 3), False)},
+                         when="2026-12-01T09:00:00Z")
+        self.assertEqual([(u["reason"], u["detail"]) for u in result.report["unplaced"]], [("Reply by Ben", "the comment it answers was removed since")])
 
     def test_the_same_reply_to_two_questions_is_two_replies(self):
         from foldin import MergeInput, combine
@@ -904,6 +994,20 @@ class Sheets(unittest.TestCase):
 
 
 class Speed(unittest.TestCase):
+    def test_a_long_table_with_one_label_on_every_other_row_is_quick(self):
+        import time
+
+        from foldin import MergeInput, combine
+        from tests.fixtures import T
+
+        def charges(fee):
+            return docx(P("Charges."), T([row for i in range(800) for row in ([f"Site {i} storage", f"GBP {fee}"], ["Handling", "GBP 50"])]), P("End."))
+
+        began = time.perf_counter()
+        result = combine(("now", charges(100)), [MergeInput("anne.docx", charges(105), "Anne")], {}, when="2026-12-01T09:00:00Z")
+        self.assertEqual(result.report["inputs"][0]["status"], "clean")
+        self.assertLess(time.perf_counter() - began, 5)
+
     def test_a_long_table_of_one_fee_repriced_is_still_a_copy(self):
         from foldin import MergeInput, combine
         from tests.fixtures import T
@@ -928,3 +1032,108 @@ class Speed(unittest.TestCase):
             result = combine(("now", base), [MergeInput("anne.docx", copy, "Anne")], {}, when="2026-12-01T09:00:00Z")
             self.assertLess(time.monotonic() - start, 3)
             self.assertEqual(result.report["inputs"][0]["status"], "clean")
+
+
+def rebates(intro=False, sealing=False, struck=False):
+    """A schedule whose second cell begins with a table of services, with a line after it."""
+    from lxml import etree
+
+    from tests.fixtures import T
+    from tests.test_fifth_review import put
+    from tests.test_fourth_review import D, xml
+
+    data = docx(P("Rebates."), T([["Warehouse", "No Sunday service."], ["Transit", "GBP 50 per day"]]), P("End."))
+    services = xml(docx(T([["Packing", "GBP 90"], *([["Sealing", "GBP 25"]] if sealing else [])])))
+    root = xml(data)
+    row = next(root.iter(W + "tr"))
+    cell = list(row.iter(W + "tc"))[1]
+    last = cell.find(W + "p")
+    last.addprevious(next(services.iter(W + "tbl")))
+    if intro:
+        line = next(xml(docx(P("Warehouse rebates are capped at GBP 500."))).iter(W + "p"))
+        cell.find(W + "tbl").addprevious(line)
+    if struck:
+        properties = etree.Element(W + "trPr")
+        row.insert(0, properties)
+        etree.SubElement(properties, W + "del", {W + "id": "42", W + "author": "Legal", W + "date": "2026-11-01T00:00:00Z"})
+    return put(data, D, root)
+
+
+class NestedTables(unittest.TestCase):
+    def test_a_new_line_before_a_table_at_the_start_of_a_cell_stays_in_the_cell(self):
+        from tests.test_fourth_review import xml
+
+        result = merge(rebates(), rebates(intro=True))
+        lines = ["".join(t.text or "" for t in p.iter(W + "t")) for p in xml(result.docx).iter(W + "p")]
+        self.assertEqual(lines, ["".join(t.text or "" for t in p.iter(W + "t")) for p in xml(rebates(intro=True)).iter(W + "p")])
+
+    def test_a_row_added_to_a_table_in_a_row_the_current_version_deletes_is_reported(self):
+        from foldin import MergeInput, combine
+
+        result = combine(("now", rebates(struck=True)), [MergeInput("anne.docx", rebates(sealing=True), "Anne", "old")], {"old": rebates()},
+                         when="2026-12-01T09:00:00Z")
+        self.assertEqual([u["detail"] for u in result.report["unplaced"]], ["the current version deletes this row with tracking"])
+
+
+def insured(scope):
+    """A clause whose insured risks are in a content control within the line."""
+    from lxml import etree
+
+    from tests.test_fifth_review import put
+    from tests.test_fourth_review import D, xml
+
+    data = docx(P("The insurer shall cover ", scope, " at all sites."))
+    body = xml(data)
+    paragraph = next(body.iter(W + "p"))
+    runs, text, inside = paragraph.findall(W + "r"), "", []
+    for run in runs:
+        start = len(text)
+        text += "".join(t.text or "" for t in run.iter(W + "t"))
+        if start >= len("The insurer shall cover ") and len(text) <= len("The insurer shall cover ") + len(scope):
+            inside.append(run)
+    control = etree.Element(W + "sdt")
+    etree.SubElement(etree.SubElement(control, W + "sdtPr"), W + "id", {W + "val": "305"})
+    content = etree.SubElement(control, W + "sdtContent")
+    inside[0].addprevious(control)
+    for run in inside:
+        content.append(run)
+    return put(data, D, body)
+
+
+class InlineControls(unittest.TestCase):
+    def test_words_added_at_either_end_of_a_control_go_inside_it(self):
+        from tests.test_fourth_review import xml
+
+        for scope in ("flood damage", "damage and theft"):
+            with self.subTest(scope):
+                result = merge(insured("damage"), insured(scope))
+                inside = next(xml(result.docx).iter(W + "sdtContent"))
+                self.assertEqual("".join(t.text or "" for t in inside.iter(W + "t")), scope)
+
+
+class SharedNotes(unittest.TestCase):
+    def test_the_same_new_words_with_a_note_in_one_copy_only_are_reported(self):
+        base = docx(P("The seller shall pay charges."))
+        anne = noted(P("The seller shall pay ", "storage", " and transit", " charges."), notes=["Subject to the cap."], after="The seller shall pay storage")
+        ben = docx(P("The seller shall pay ", "storage", " and transit", " charges."))
+        result = merge(base, anne, ben)
+        self.assertEqual([u["reason"] for u in result.report["unplaced"]], ["Footnote left out by Ben"])
+
+    def test_removing_one_of_two_note_numbers_in_one_run_keeps_the_other(self):
+        from tests.test_fifth_review import put
+        from tests.test_fourth_review import D, xml
+
+        both = docx(P("The fee schedule applies."), P("Rates include tax."), footnotes=["Excludes local tax.", "Includes import duty."])
+        root = xml(both)
+        first, second = root.iter(W + "footnoteReference")
+        holder = second.getparent()
+        first.getparent().append(second)
+        holder.getparent().remove(holder)
+        both = put(both, D, root)
+        root = xml(both)
+        removed = next(root.iter(W + "footnoteReference")).getparent()
+        removed.remove(next(removed.iter(W + "footnoteReference")))
+        result = merge(both, put(both, D, root))
+        self.assertEqual(result.report["unplaced"], [])
+        self.assertEqual(len([m for m in xml(docx_rejecting(result.docx, "nobody")).iter(W + "footnoteReference")
+                              if not any(a.tag == W + "del" for a in m.iterancestors())]), 1)

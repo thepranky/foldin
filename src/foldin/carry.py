@@ -117,12 +117,16 @@ def _ends_alike(a, b, enough=8):
     return a[len(a) - want:] == b[len(b) - want:] if want else not a.strip()[-1:].isalnum()
 
 
-def _in_struck_row(current, story, key):
-    """Whether the clause is in a table row that the current version deletes with tracking, or in a table in one."""
+def _in_struck_row(current, story, key, below=None):
+    """Whether the clause is in a table row that the current version deletes with tracking, or in a table in one.
+
+    With ``below``, only rows of tables less deep than that count: a row after the clause's own row is not in it.
+    """
     view = current.stories[story]
     para = next((p for p in view.paras if p.key == key), None)
     rows = para.element(view).iterancestors(W + "tr") if para is not None else ()
-    return any(row.find(f"{W}trPr/{W}del") is not None for row in rows)  # a table in a cell goes out with its row
+    return any(row.find(f"{W}trPr/{W}del") is not None and (below is None or len(list(row.iterancestors(W + "tbl"))) < below)
+               for row in rows)  # a table in a cell goes out with its row
 
 
 def _regions(pairing):
@@ -578,7 +582,8 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                 out.unplaced.append(Unplaced(changes.input, item.author, item.story, before.get(item.after_key), item.text, "paragraph removed since"))
                 continue
             after = before.get(item.after_key) if item.after_key else None
-            if item.kind == "para" and item.depth and after is not None and _in_struck_row(current, item.story, after):
+            if item.depth and after is not None and (item.kind == "para" and _in_struck_row(current, item.story, after)
+                                                     or item.kind == "row" and _in_struck_row(current, item.story, after, item.depth)):
                 # The current version takes the whole row out with tracking: the new clause would go out with it.
                 out.unplaced.append(Unplaced(changes.input, item.author, item.story, after, item.text, f"Change by {item.author}",
                                              "the current version deletes this row with tracking"))
@@ -691,7 +696,11 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         parent = by_id.get(c.parent_id)
         return (parent.author, normalize(parent.text)[0]) if parent else None
 
-    there = {(c.para_key, c.start, c.end, c.author, normalize(c.text)[0], under(c)) for c in current.comments}
+    def reach(c):
+        return (c.end_key, c.end_offset) if c.end_key else None
+
+    there = {(c.para_key, c.start, c.end, c.author, normalize(c.text)[0], under(c), reach(c)) for c in current.comments}
+    new_ids = {c.ref.id for c in changes.comments}
     # A comment on words the current version has added too: it is there if it is on those words.
     on_words = {}
     for c in current.comments:
@@ -712,12 +721,19 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             text = current_paras[pairing.base.key].text if same_words else ""
             same_words = [c for c in same_words if _ends_alike(text[:c.start], comment.words_after)]
             same_words = [c for c in same_words if under(c) == comment.parent_key]
-            if (pairing.base.key, start, end, *said, comment.parent_key) in there or same_words:
-                out.duplicates += 1  # the current version already has this comment here
-                continue
             ends_in = None
             if comment.ends_in and (last := pairings.get(comment.ends_in[0])) is not None and not last.doubtful:
                 ends_in = (last.base.key, last.base_position(comment.ends_in[1], end=True))
+            if (pairing.base.key, start, end, *said, comment.parent_key, ends_in) in there or same_words:
+                out.duplicates += 1  # the current version already has this comment here
+                continue
+            if comment.parent_key and comment.ref.parent_id not in new_ids and not any(
+                    (c.author, normalize(c.text)[0]) == comment.parent_key and c.para_key == pairing.base.key and c.start <= end and start <= c.end
+                    for c in current.comments):
+                # It answers a comment that was there before and has gone since: a question with the same words elsewhere is another one.
+                out.unplaced.append(Unplaced(changes.input, comment.ref.author, pairing.base.story, pairing.base.key, comment.ref.text,
+                                             f"Reply by {comment.ref.author}", "the comment it answers was removed since"))
+                continue
             out.comments.append(replace(comment, para_key=pairing.base.key, start=start, end=end, ends_in=ends_in))
             continue
         anchor = current_paras.get(before.get(comment.para_key))

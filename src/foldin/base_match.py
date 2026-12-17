@@ -35,8 +35,17 @@ class BaseMatch:
 
 def _paragraphs(view, *, accepted=False):
     """The document's paragraphs, with its tracked changes rejected, or ``accepted``."""
-    return [normalize(p.text if accepted else p.original)[0] for story in view.stories.values() for p in story.paras
+    return [normalize(p.text if accepted else p.original)[0] for story in _in_order(view) for p in story.paras
             if not (accepted and getattr(p, "struck_out", False))]
+
+
+def _in_order(view):
+    """The stories, headers and footers in the order of the sections that show them: a program may number their files afresh."""
+    def place(item):
+        at, (name, story) = item
+        slots = getattr(story, "slots", ())
+        return (0, at) if name == "body" else (1, min(slots), at) if slots else (2, at)
+    return [story for _, (_, story) in sorted(enumerate(view.stories.items()), key=place)]
 
 
 def _matched(a, b):
@@ -61,6 +70,16 @@ def _shares_a_word(a, b):
         return {t for p in paragraphs for t in tokens(p) if any(c.isalpha() for c in t)}
     mine, theirs = words(a), words(b)
     return bool(mine & theirs) or not mine or not theirs
+
+
+GROWN_KEEPS = 0.9  # a copy that keeps this share of a version's words, in order, grew from it
+GROWN_FROM = 20  # words: fewer say too little
+
+
+def _grown_from(version, copy):
+    """Does the copy keep nearly all of the version, in order, with a lot added: a schedule appended, say?"""
+    kept = _words(" ".join(version))
+    return len(kept) >= GROWN_FROM and _matched(kept, _words(" ".join(copy)))[1] >= GROWN_KEEPS * len(kept)
 
 
 def distance(a, b, *, ordered=False):
@@ -107,7 +126,7 @@ def match_base(copy, versions) -> BaseMatch:
     rows = [(v, d, s, distance(target, texts[v], ordered=True)[0] if sum(r[1] == d for r in rows) > 1 else 0) for v, d, s, _ in rows]
     rows.sort(key=lambda row: row[1:4:2])
     candidates = [(version_id, similarity) for version_id, _, similarity, _ in rows]
-    if not rows or rows[0][2] < UNRELATED_BELOW:
+    if not rows or rows[0][2] < UNRELATED_BELOW and not _grown_from(texts[rows[0][0]], target):
         return BaseMatch("unrelated", None, candidates)
     twins = [(v, s) for v, _, s, _ in rows[1:] if texts[v] == texts[rows[0][0]]]
     if twins:  # the closest version has the same words as another

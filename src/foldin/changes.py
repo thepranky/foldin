@@ -61,6 +61,8 @@ class Edit:
     parts: tuple = ()
     # Words several people struck out next to each other, left to right: (how many characters, who, when).
     struck: tuple = ()
+    # The id of the content control within the line that the new words are in, in the copy.
+    control: str | None = None
 
 
 @dataclass(frozen=True)
@@ -831,14 +833,30 @@ def _slid(opcodes, a, b, doubtful=None):
     return [tuple(op) for op in ops if op[1] != op[2] or op[3] != op[4]]
 
 
+def _in_place(a, b):
+    """Opcodes pairing two lists of the same length line for line: "equal" where they agree, "replace" elsewhere."""
+    ops = []
+    for i, (x, y) in enumerate(zip(a, b)):
+        tag = "equal" if x == y else "replace"
+        if ops and ops[-1][0] == tag:
+            ops[-1][2] = ops[-1][4] = i + 1
+        else:
+            ops.append([tag, i, i + 1, i, i + 1])
+    return [tuple(op) for op in ops]
+
+
 def _anchored(a, b):
     """Opcodes that turn ``a`` into ``b``, keeping lines found exactly once on each side in place first.
 
     A line such as "Branch: Leeds" names the part it is in: when a like part is taken out before it and another
     added after, it lines up with itself, not with the line of the part before it.
     """
-    plain = SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
     count_a, count_b = Counter(a), Counter(b)
+    if len(a) == len(b) and all(x == y or x not in count_b and y not in count_a for x, y in zip(a, b)):
+        # Every line that differs where it stands is found nowhere on the other side: line for line is the best
+        # line-up there is, found without comparing each of many repeated lines with all the others.
+        return _in_place(a, b)
+    plain = SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
     at_b = {line: j for j, line in enumerate(b) if count_b[line] == 1}
     pairs = [(i, at_b[line]) for i, line in enumerate(a) if count_a[line] == 1 and line in at_b]
     # Only a line that the plain line-up pairs one for one with another line, rewritten, on both sides needs it: one
@@ -1076,9 +1094,13 @@ def _add_edits(edits, index, pairing, author, before, after, start, end, cs, ce,
 
     base, copy = pairing.base, pairing.copy
     start, end, cs, ce = _where_struck(base.text, copy.text, start, end, cs, ce, spans)
+    if start == end and cs < ce and not spans:
+        start, end, cs, ce = _into_its_control(copy, start, cs, ce)
     # A retyped phrase keeps some of its words, so the deletion may sit a few words away from the word that differs.
     # Text next to the gap that someone inserted with tracking shows who made the change.
-    beside = [a for a in copy.inserted_by[max(0, cs - 1):ce + 1] if a is not None]
+    # Not an insertion the base has pending already: that person didn't touch these words now.
+    known = set(base.inserted_by[max(0, start - 1):end + 1])
+    beside = [a for a in copy.inserted_by[max(0, cs - 1):ce + 1] if a is not None and a not in known]
     deleter = (spans[0].author, spans[0].date, "tracked") if spans else (beside[0], None, "tracked") if beside else (author, None, "untracked")
     segments = _segments(_filled(copy.inserted_by[cs:ce], copy.text[cs:ce]), author)
     if not segments:
@@ -1099,10 +1121,33 @@ def _add_edits(edits, index, pairing, author, before, after, start, end, cs, ce,
             same_link = link == old_link and (start == end or before.at(end - 1)[2] == link)
             edits.append(Edit(index, base.story, base.key, start, end, copy.text[s2:e2], name, None, "tracked" if tracked else "untracked",
                               settings_between(old, new, run), None if same_link else link, past_note=past_note,
+                              control=_inline_control(copy, s2, e2),
                               notes=tuple((n.offset - s2, f"{n.kind}:{n.id}") for n in copy.notes
                                             if s2 < n.offset < e2 or n.offset == s2 == cs and start != end),
                               struck=_struck_by(base.text, start, end, spans) if start != end else ()))
             start = end
+
+
+def _into_its_control(copy, start, cs, ce):
+    """New words with a space at one end may be read a character either way, " flood" or "flood ": the way that has
+    them all in a content control of the copy is where they belong."""
+    text = copy.text
+    if _inline_control(copy, cs, ce) is None:
+        for d in (1, -1, 2, -2):
+            fits = text[cs:cs + d] == text[ce:ce + d] if d > 0 else text[cs + d:cs] == text[ce + d:ce]
+            if 0 <= cs + d and ce + d <= len(text) and fits and _inline_control(copy, cs + d, ce + d) is not None:
+                return start + d, start + d, cs + d, ce + d
+    return start, start, cs, ce
+
+
+def _inline_control(para, start, end):
+    """The id of the content control within the line that all of ``para.text[start:end]`` is in, or None."""
+    found = set()
+    for run in para.runs[start:end]:
+        holder = next((a for a in run.iterancestors(W + "sdt", W + "p") if a.tag == W + "sdt"), None) if run is not None else None
+        mark = holder.find(f"{W}sdtPr/{W}id") if holder is not None else None
+        found.add(mark.get(W + "val") if mark is not None else None)
+    return found.pop() if len(found) == 1 else None
 
 
 def _tracked_pieces(old_text, copy, start, end, cs, ce, spans):
@@ -1128,7 +1173,8 @@ def _tracked_pieces(old_text, copy, start, end, cs, ce, spans):
 
     def add(b1, b2, k1, k2, struck):
         last = pieces[-1] if pieces else None
-        if last is not None and last[1] == b1 and last[3] == k1:
+        # A deletion after an insertion starts another change: Ben's "5" to "8" then Cara's "00" to "25" are two.
+        if last is not None and last[1] == b1 and last[3] == k1 and not (struck and last[3] > last[2]):
             last[1], last[3], last[4] = b2, k2, last[4] + struck
         else:
             pieces.append([b1, b2, k1, k2, struck])
@@ -1743,12 +1789,20 @@ def _marks_a_clash(comment, para):
     return inserted or deleted
 
 
-def _same_anchor(old, new, pairing):
+def _same_anchor(old, new, pairing, pairings=None):
     """Map both ends back through edits so changes to the commented words aren't moves."""
     if pairing is None:
         return old.para_key is None and new.para_key is None
     if old.para_key != pairing.base.key:
         return False
+    if old.end_key or new.end_key:
+        # A range that goes on into later clauses ends in the same clause, at the same words.
+        last = (pairings or {}).get(new.end_key)
+        if last is None or last.base.key != old.end_key:
+            return False
+        at = last.base_position(new.end_offset, end=True)
+        if last.base.text[min(at, old.end_offset):max(at, old.end_offset)].strip():
+            return False
     start = pairing.base_position(new.start)
     end = pairing.base_position(new.end, end=True)
     text = pairing.base.text
@@ -1788,7 +1842,7 @@ def _existing_comments(base, copy, pairings):
             pairing = pairings.get(comment.para_key)
             key = pairing.base.key if pairing is not None else None
             if scope == "range":
-                match = next((c for c in rows if _same_anchor(c, comment, pairing)), None)
+                match = next((c for c in rows if _same_anchor(c, comment, pairing, pairings)), None)
             else:
                 match = next((c for c in rows if scope == "any" or c.para_key == key), None)
             if match is not None:
@@ -1821,6 +1875,8 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
                 if new:
                     target = new.text[comment.start:comment.end]
                     detail = f'moved to "{target}" in paragraph {new.index + 1} at offset {comment.start}'
+                    if comment.end_key:
+                        detail += f", running on to paragraph {para_index(comment.end_key) + 1}"
                 report(old.story if old else "body", old.key if old else None, "Comment anchor change", comment.text, detail)
             continue
         if ours(comment, signed) and _marks_a_clash(comment, copy_paras.get(comment.para_key)):
@@ -1839,6 +1895,15 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
             words = text[comment.start:comment.end] if (start == end or changed) and comment.start < comment.end and not comment.end_key else ""
             last = pairings.get(comment.end_key)
             ends_in = (last.base.key, last.base_position(comment.end_offset, end=True)) if last is not None and last.base.story == pairing.base.story else None
+            if comment.end_key and last is None:
+                # It runs on into a new clause: as far as the last clause the base has, and somebody looks at the rest.
+                key = comment.end_key
+                while key != comment.para_key and key not in pairings and para_index(key) > 0:
+                    key = f"{key.rsplit(':', 1)[0]}:{para_index(key) - 1}"
+                if key != comment.para_key and key in pairings and pairings[key].base.story == pairing.base.story:
+                    ends_in = (pairings[key].base.key, len(pairings[key].base.text))
+                report(pairing.base.story, pairing.base.key, "Comment range change", comment.text,
+                       f"it runs on into a new clause, paragraph {para_index(comment.end_key) + 1}, and ends before it here")
             out.append(NewComment(input, pairing.base.story, pairing.base.key, start, end, comment, parent_key, words,
                                   text[max(0, comment.start - 40):comment.start] if words else "", ends_in=ends_in))
             continue

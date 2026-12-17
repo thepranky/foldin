@@ -90,6 +90,9 @@ def _row(item, paras):
         return {"kind": "edit", **row, "old": text[item.start:item.end], "new": item.text}
     if isinstance(item, ParaInsert):
         kind = {"para": "new clause", "row": "new table row", "table": "new table"}[item.kind]
+        if item.after_key is None:  # first in the document: before what is first now
+            first = next((t for key, t in paras.items() if key.startswith(f"{item.story}:")), "")
+            return {"kind": kind, **row, "paragraph": first, "new": item.text, "place": "before paragraph"}
         return {"kind": kind, **row, "new": item.text, "place": "before paragraph" if item.before else "after paragraph"}
     if isinstance(item, ParaDelete):
         return {"kind": "deleted table row" if item.row else "deleted clause", **row, "old": text}
@@ -100,7 +103,12 @@ def _row(item, paras):
         return {"kind": kind, **row, words: change.wording, **({"detail": change.detail} if change.detail else {})}
     if isinstance(item, Unsupported):
         return {"kind": item.description.lower(), **row, "words": item.wording, **({"detail": item.detail} if item.detail else {}), "can_be_merged": False}
-    return {"kind": "reply" if item.parent_key else "comment", **row, "author": item.ref.author, "on": item.new_words or text[item.start:item.end], "new": item.ref.text}
+    on = item.new_words or text[item.start:item.end]
+    if getattr(item, "ends_in", None):  # a range over several clauses: all their words, a line between each
+        story, last = item.para_key.rsplit(":", 1)[0], int(item.ends_in[0].rsplit(":", 1)[1])
+        between = [paras.get(f"{story}:{n}", "") for n in range(int(item.para_key.rsplit(":", 1)[1]) + 1, last)]
+        on = "\n".join([text[item.start:], *between, paras.get(item.ends_in[0], "")[:item.ends_in[1]]])
+    return {"kind": "reply" if item.parent_key else "comment", **row, "author": item.ref.author, "on": on, "new": item.ref.text}
 
 
 def _changes(args):
