@@ -40,7 +40,7 @@ class MergeBenchmarkTests(TestCase):
             truth = builder(case, "1").build(folder)
             current = (folder / truth["current"]).read_bytes()
             info = foldin(folder, truth, work, None)
-            good = score(truth, current, (work / "merged.docx").read_bytes(), json.loads((work / "report.json").read_text()),
+            good = score(truth, current, (work / "merged.docx").read_bytes(), json.loads((work / "report.json").read_text(encoding="utf-8")),
                          {c["file"]: (folder / c["file"]).read_bytes() for c in truth["copies"]})
             nothing = score(truth, current, current)
         self.assertEqual(info, {"bases_right": len(truth["copies"]), "asked": 0})

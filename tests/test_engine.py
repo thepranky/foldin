@@ -716,7 +716,7 @@ class EngineTests(TestCase):
 
         banned = ("provider", "openai", "anthropic", "llm", "assistant", "embedding", "semantic")
         for path in Path(package.__file__).parent.glob("*.py"):
-            for node in ast.walk(ast.parse(path.read_text())):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 names = []
                 if isinstance(node, ast.Import):
                     names = [a.name for a in node.names]

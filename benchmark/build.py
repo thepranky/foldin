@@ -569,7 +569,7 @@ def main():
         truth = builder(case, args.seed).build(args.out / "inputs" / case[0])
         target = args.out / "truth" / f"{case[0]}.json"
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(truth, indent=1, ensure_ascii=False))
+        target.write_text(json.dumps(truth, indent=1, ensure_ascii=False), encoding="utf-8")
         print(case[0], f"{len(truth['versions'])} versions, {len(truth['copies'])} copies, {len(truth['ops'])} planted changes")
 
 

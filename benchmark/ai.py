@@ -16,7 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-PROMPT = (Path(__file__).parent / "ai_prompt.md").read_text()
+PROMPT = (Path(__file__).parent / "ai_prompt.md").read_text(encoding="utf-8")
 
 
 def command(model, folder, name):
@@ -27,7 +27,7 @@ def command(model, folder, name):
 
 
 def one(work, model, case, python, name, limit):
-    truth = json.loads((work / "truth" / f"{case}.json").read_text())
+    truth = json.loads((work / "truth" / f"{case}.json").read_text(encoding="utf-8"))
     out = work / "outputs" / f"ai-{model}" / case
     folder = work / "ai" / model / case
     if (out / "merged.docx").exists():
@@ -38,7 +38,7 @@ def one(work, model, case, python, name, limit):
                            copies="\n".join(f"  - `{c['file']}` from {c['person']}" for c in truth["copies"]))
     out.mkdir(parents=True, exist_ok=True)
     started, ended = time.monotonic(), "finished"
-    with open(out / "log.jsonl", "w") as log:
+    with open(out / "log.jsonl", "w", encoding="utf-8") as log:
         try:
             done = subprocess.run(command(model, folder, name), input=prompt, text=True, cwd=folder, stdout=log, stderr=subprocess.STDOUT, timeout=limit)
             ended = "finished" if done.returncode == 0 else f"exit {done.returncode}"
@@ -48,7 +48,7 @@ def one(work, model, case, python, name, limit):
         if (folder / file).exists():
             shutil.copy(folder / file, out / file)
     minutes = round((time.monotonic() - started) / 60, 1)
-    (out / "run.json").write_text(json.dumps({"minutes": minutes, "ended": ended}))
+    (out / "run.json").write_text(json.dumps({"minutes": minutes, "ended": ended}), encoding="utf-8")
     return f"{case}: {ended} after {minutes} min, {'has' if (out / 'merged.docx').exists() else 'NO'} merged.docx"
 
 
