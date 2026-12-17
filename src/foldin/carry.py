@@ -238,8 +238,7 @@ def _already_there(item, rows, current, earlier):
             continue
         if kind != "para" and layout(element, paras, story) != item.cells:
             continue  # the same words in other cells
-        anchor = next((p for p in story.paras if p.key == item.after_key), None) if item.depth else None
-        if kind != "row" and anchor is not None and _cell(element, item.depth) is not _cell(anchor.element(story), item.depth):
+        if kind != "row" and not _same_cell(item, element, story):
             continue  # the same words in the next cell along
         # Blank lines are all alike: only the very next one is the same one.
         if any(wanted) or paras[0].index == (para_index(earlier) + 1 if earlier else 0):
@@ -250,6 +249,12 @@ def _already_there(item, rows, current, earlier):
 def _cell(element, depth):
     """The cell of a table ``depth`` tables deep that holds ``element``."""
     return next((a for a in element.iterancestors(W + "tc") if len(list(a.iterancestors(W + "tbl"))) == depth), None)
+
+
+def _same_cell(item, element, story):
+    """Is ``element`` in the cell that a new line or table in a cell goes in, next to the paragraph it follows or precedes?"""
+    anchor = next((p for p in story.paras if p.key == item.after_key), None) if item.depth else None
+    return anchor is None or _cell(element, item.depth) is _cell(anchor.element(story), item.depth)
 
 
 def _unlike(item, block, current):
@@ -428,6 +433,8 @@ def _rival_clauses(out, fresh, added, base_paras, pairings, current):
             paras = _paras_of(block)
             element = paras[0].element(current.stories[paras[0].story]) if block is paras[0] else block.element
             kind = {"p": "para", "tr": "row", "tbl": "table"}[etree.QName(element).localname]
+            if kind != "row" and not _same_cell(item, element, current.stories[paras[0].story]):
+                continue  # new wording in the next cell along is no rival
             if kind == item.kind and any(p.text.strip() for p in paras) and not all(normalize(p.text)[0] in old for p in paras):
                 beside = " | ".join(p.text for p in paras if p.text.strip() or kind != "para")  # empty cells keep their place
                 out.edits[:] = [replace(i, beside=beside) if i is item else i for i in out.edits]

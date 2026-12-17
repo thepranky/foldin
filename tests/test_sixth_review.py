@@ -76,6 +76,7 @@ class Cells(unittest.TestCase):
         result = merge(cell(0), cell(0, "Rate", "GBP 125"), current=cell(1, "Rate"))
         grouped = [[words(p) for p in tc.iter(W + "p")] for tc in settle(xml(result.docx), True).iter(W + "tc")]
         self.assertEqual(grouped, [["Net", "Rate", "GBP 125"], ["Rate", "Gross"]])
+        self.assertEqual(result.report["collisions"], [])
 
 
 class Order(unittest.TestCase):

@@ -455,7 +455,7 @@ def plan(current, changesets, inputs) -> MergePlan:
     _tell_apart(sorted(changesets, key=lambda c: c.input))
     depth_of = lambda key: sum(1 for a in paras[key].element(current.stories[paras[key].story]).iterancestors() if a.tag == W + "tbl")  # noqa: E731
     kept_rows = list(_keep_rows(changesets, depth_of))
-    edits, collisions, comments, unplaced, others, links, seen, shared, twins = [], [], [], [], [], [], {}, {}, {}
+    edits, collisions, comments, unplaced, others, links, seen, shared, twins, kept = [], [], [], [], [], [], {}, {}, {}, {}
     for changes in sorted(changesets, key=lambda c: c.input):
         author = inputs[changes.input].author
         inputs[changes.input].duplicates += changes.duplicates
@@ -464,9 +464,13 @@ def plan(current, changesets, inputs) -> MergePlan:
             if identity in seen and seen[identity] != changes.input:
                 inputs[changes.input].duplicates += 1
                 shared.setdefault(identity, set()).add(changes.input)
+                first = kept[identity]
+                if isinstance(item, Format) and len(item.settings) > len(first.settings):
+                    # Word may write bold for both scripts or for one: keep the one that says more, whoever came first.
+                    others[next(n for n, o in enumerate(others) if o is first)] = kept[identity] = replace(first, settings=item.settings)
                 twins.setdefault(identity, []).append(item)
                 continue
-            seen[identity] = changes.input
+            seen[identity], kept[identity] = changes.input, item
             (others if not isinstance(item, (Edit, ParaInsert, ParaDelete)) else links if isinstance(item, Edit) and item.relink else edits).append(item)
         collisions.extend(changes.collisions)
         comments.extend(changes.comments)

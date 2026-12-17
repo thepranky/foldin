@@ -534,6 +534,57 @@ def _sentences(words):
     return [*starts, len(words)]
 
 
+LINE_UP = 10_000  # sentences on one side times the other, beyond which the plain comparison lines them up
+
+
+def _line_up(a, b):
+    """Opcodes between two lists of sentences: as many the same as can be, and of those ways, the one that leaves
+    the most alike sentences facing each other, so that February's fee faces February's and not January's."""
+    lo = 0
+    while lo < min(len(a), len(b)) and a[lo] == b[lo]:
+        lo += 1
+    hi = 0
+    while hi < min(len(a), len(b)) - lo and a[-1 - hi] == b[-1 - hi]:
+        hi += 1
+    middle_a, middle_b = a[lo:len(a) - hi], b[lo:len(b) - hi]
+    n, m = len(middle_a), len(middle_b)
+    if n * m > LINE_UP:
+        return _token_matcher(a, b).get_opcodes()
+    words_a = [Counter(x.split()) for x in middle_a]
+    words_b = [Counter(y.split()) for y in middle_b]
+
+    def alike(i, j):
+        shared = sum((words_a[i] & words_b[j]).values())
+        total = sum(words_a[i].values()) + sum(words_b[j].values())
+        return 0.99 * 2 * shared / total if total else 0.0
+
+    same = min(n, m) + 1  # worth more than any number of merely alike pairs
+    best = [[0.0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            best[i][j] = max(best[i + 1][j + 1] + (same if middle_a[i] == middle_b[j] else alike(i, j)), best[i + 1][j], best[i][j + 1])
+    pairs, i, j = [(k, k) for k in range(lo)], 0, 0
+    while i < n and j < m:
+        if middle_a[i] == middle_b[j] and best[i][j] == best[i + 1][j + 1] + same:
+            pairs.append((lo + i, lo + j))
+            i, j = i + 1, j + 1
+        elif middle_a[i] != middle_b[j] and best[i][j] == best[i + 1][j + 1] + alike(i, j):
+            i, j = i + 1, j + 1
+        elif best[i][j] == best[i + 1][j]:
+            i += 1
+        else:
+            j += 1
+    pairs += [(len(a) - hi + k, len(b) - hi + k) for k in range(hi)]
+    out, i, j = [], 0, 0
+    for x, y in [*pairs, (len(a), len(b))]:
+        if x > i or y > j:
+            out.append(("replace" if x > i and y > j else "delete" if x > i else "insert", i, x, j, y))
+        if x < len(a):
+            out.append(("equal", x, x + 1, y, y + 1))
+        i, j = x + 1, y + 1
+    return out
+
+
 def _by_sentence(ta, tb):
     """Token opcodes, lining up whole sentences first.
 
@@ -548,7 +599,7 @@ def _by_sentence(ta, tb):
     whole_a = ["".join(ta[s:e]) for s, e in zip(sa, sa[1:])]  # exactly: a space more is a change
     whole_b = ["".join(tb[s:e]) for s, e in zip(sb, sb[1:])]  # exactly: a space more is a change
     out = []
-    for tag, i1, i2, j1, j2 in _token_matcher(whole_a, whole_b).get_opcodes():
+    for tag, i1, i2, j1, j2 in _line_up(whole_a, whole_b):
         a1, a2, b1, b2 = sa[i1], sa[i2], sb[j1], sb[j2]
         if tag == "equal":
             out.append(("equal", a1, a2, b1, b2))
@@ -1379,12 +1430,15 @@ def _same_anchor(old, new, pairing):
         return old.para_key is None and new.para_key is None
     if old.para_key != pairing.base.key:
         return False
-    if normalize(pairing.base.text[old.start:old.end])[0] == normalize(pairing.copy.text[new.start:new.end])[0] and pairing.base.text[old.start:old.end].strip():
-        return True  # the same words, in a clause rewritten around them
     start = pairing.base_position(new.start)
     end = pairing.base_position(new.end, end=True)
     text = pairing.base.text
-    return not (text[min(start, old.start):max(start, old.start)].strip() or text[min(end, old.end):max(end, old.end)].strip())
+    if not (text[min(start, old.start):max(start, old.start)].strip() or text[min(end, old.end):max(end, old.end)].strip()):
+        return True
+    # The same words, in a clause rewritten around them, as long as they are there only once: "30" may be a fee or a limit.
+    was, now = text[old.start:old.end], pairing.copy.text[new.start:new.end]
+    return (bool(was.strip()) and normalize(was)[0] == normalize(now)[0]
+            and text.count(was) == 1 and pairing.copy.text.count(now) == 1)
 
 
 def _stayed(old, new, base_paras, copy_paras, pairings):
