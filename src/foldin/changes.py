@@ -108,7 +108,9 @@ class NoteInsert:
     note: Note
     author: str
     date: str | None
-    # How many other notes' numbers come right before it, at the same place, in the copy.
+    # The note before it at the same place in the copy that was there before, if any (``after_note``),
+    # and how many new notes' numbers come between that one, or the words, and it.
+    after_note: str | None = None
     past_notes: int = 0
 
 
@@ -490,13 +492,23 @@ def note_layout(raw):
     return _shape(root, words)
 
 
+def _setting_look(node):
+    """One formatting setting with all it says: on written as "1" or "true" or not at all is the same."""
+    values = dict(node.attrib)
+    if values.get(W + "val") in {"1", "true", "on"}:
+        del values[W + "val"]
+    elif values.get(W + "val") in {"false", "off"}:
+        values[W + "val"] = "0"
+    return etree.QName(node).localname, tuple(sorted(values.items()))
+
+
 def note_look(raw):
     """How a footnote or endnote's words look, run by run: struck-out words are not the same note as plain ones."""
     out = []
     for r in etree.fromstring(raw).iter(W + "r"):
         text = "".join(t.text or "" for t in r.iter(W + "t"))
         props = r.find(W + "rPr")
-        look = tuple(sorted((etree.QName(c).localname, c.get(W + "val", "")) for c in props if c.tag != W + "rStyle")) if props is not None else ()
+        look = tuple(sorted(_setting_look(c) for c in props if isinstance(c.tag, str) and c.tag != W + "rStyle")) if props is not None else ()
         if not text:
             continue
         if out and out[-1][1] == look:
@@ -550,6 +562,7 @@ def _sentences(words):
     return [*starts, len(words)]
 
 
+FIGURES = re.compile(r"\d+(?:[.,]\d+)*")
 LINE_UP = 10_000  # sentences on one side times the other, beyond which the plain comparison lines them up
 
 
@@ -568,12 +581,17 @@ def _line_up(a, b):
         return _token_matcher(a, b).get_opcodes()
     words_a = [frozenset(x.split()) for x in middle_a]
     words_b = [frozenset(y.split()) for y in middle_b]
+    figures_a = [FIGURES.sub("#", " ".join(x.split())) for x in middle_a]
+    figures_b = [FIGURES.sub("#", " ".join(y.split())) for y in middle_b]
     likeness = {}
 
     def alike(i, j):
+        # The same sentence with other figures is nearly the same one: February's fee of 100 or of 200.
+        # Other words make it another sentence, however many words it shares: January's fee is not February's.
         if (i, j) not in likeness:
             total = len(words_a[i]) + len(words_b[j])
-            likeness[i, j] = 0.99 * 2 * len(words_a[i] & words_b[j]) / total if total else 0.0
+            shared = 2 * len(words_a[i] & words_b[j]) / total if total else 0.0
+            likeness[i, j] = 0.99 if figures_a[i] == figures_b[j] else 0.1 * shared
         return likeness[i, j]
 
     same = 1.0  # a sentence the same on both sides; alike ones count by how much they share
@@ -960,6 +978,14 @@ def _struck_by(text, start, end, spans):
     return tuple((len(s.text), s.author, s.date) for s in spans)
 
 
+def _spaces_before(text, at):
+    return text[:at][len(text[:at].rstrip()):]
+
+
+def _spaces_after(text, at):
+    return text[at:][:len(text[at:]) - len(text[at:].lstrip())]
+
+
 def _where_struck(old, new, start, end, cs, ce, spans):
     """Where several people's struck-out words really are, when the comparison put the deletion a few spaces off.
 
@@ -968,12 +994,13 @@ def _where_struck(old, new, start, end, cs, ce, spans):
     joined = "".join(s.text for s in spans)
     if not spans or old[start:end] == joined:
         return start, end, cs, ce
-    if cs == ce and len({s.offset for s in spans}) == 1:
+    if cs == ce and len({s.offset for s in spans}) == 1 and old[start:end].split() == joined.split():
         # Where the copy says they were: the comparison may take a space more or less where spaces were run together.
+        # The spaces on either side must be those the copy has there.
         there, size = spans[0].offset, len(joined)
         for at in sorted(range(max(0, start - SHIFT), min(len(old) - size, start + SHIFT) + 1), key=lambda a: abs(a - start)):
-            before, after = min(SHIFT, at, there), min(SHIFT, len(old) - at - size, len(new) - there)
-            if old[at:at + size] == joined and old[at - before:at] == new[there - before:there] and old[at + size:at + size + after] == new[there:there + after]:
+            if (old[at:at + size] == joined and _spaces_before(old, at) == _spaces_before(new, there)
+                    and _spaces_after(old, at + size) == _spaces_after(new, there)):
                 return at, at + size, there, there
     if len({s.author for s in spans}) < 2:
         return start, end, cs, ce
@@ -1431,9 +1458,11 @@ def _note_changes(input, base, copy, package, pairings, holders, removed, new, e
             inside[name] = note
         elif para.key in pairings:
             pairing = pairings[para.key]
-            earlier = para.notes[:next(n for n, r in enumerate(para.notes) if r is ref)]
+            earlier = [r for r in para.notes[:next(n for n, r in enumerate(para.notes) if r is ref)] if r.offset == ref.offset]
+            old = [n for n, r in enumerate(earlier) if f"{r.kind}:{r.id}" not in new]
+            follows = f"{earlier[old[-1]].kind}:{earlier[old[-1]].id}" if old else None
             others.append(NoteInsert(input, pairing.base.story, pairing.base.key, pairing.base_position(ref.offset, end=True), note, ref.author or author, None,
-                                     past_notes=sum(r.offset == ref.offset for r in earlier)))
+                                     after_note=follows, past_notes=len(earlier) - (old[-1] + 1 if old else 0)))
     edits[:] = [replace(e, notes=tuple((at, inside[found]) for at, found in e.notes if found in inside)) if isinstance(e, Edit) and e.notes else e for e in edits]
 
 

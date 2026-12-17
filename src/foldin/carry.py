@@ -367,7 +367,8 @@ def _carry_others(out, changes, pairings, names, base, current):
                     out.unplaced.append(replace(unplaced_change(item, reason=f"Formatting change by {item.author}"), story=pairing.base.story,
                                                 para_key=pairing.base.key, detail=f"the current version has this {item.note.kind} formatted otherwise"))
                 continue
-            out.others.append(replace(item, story=pairing.base.story, para_key=pairing.base.key, offset=offset))
+            out.others.append(replace(item, story=pairing.base.story, para_key=pairing.base.key, offset=offset,
+                                      after_note=names.get(item.after_note) if item.after_note else None))
         elif _note_changed(base, current, item.para_key, pairing.base, item.note_story):
             out.unplaced.append(replace(unplaced_change(item), story=pairing.base.story, para_key=pairing.base.key,
                                         detail="the current version has changed this note since"))
@@ -605,11 +606,20 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
     # A colleague's deletion that somebody typed over in the same copy goes with their new words: the two are one replacement.
     for (key, author), (_, rows) in list(by_para.items()):
         for row in [r for r in rows if isinstance(r[0], Edit) and not r[0].text and r[0].start != r[0].end]:
-            typist = next((a for (k, a), (_, more) in by_para.items() if k == key and a != author
-                           and any(i.text and row[0].start <= i.start <= row[0].end for i, _ in more)), None)
-            if typist is not None:
+            if row not in rows:
+                continue
+            typed = lambda r: isinstance(r[0], Edit) and r[0].text and row[0].start <= r[0].start <= row[0].end  # noqa: E731
+            typists = [a for (k, a), (_, more) in by_para.items() if k == key and a != author and any(map(typed, more))]
+            if typists:
+                # Several people may have typed the new words: they are all one wording, under the first of them.
                 rows.remove(row)
-                by_para[key, typist][1].append(row)
+                into = by_para[key, typists[0]][1]
+                into.append(row)
+                for other in typists[1:]:
+                    more = by_para[key, other][1]
+                    for typed_row in [r for r in more if typed(r)]:
+                        more.remove(typed_row)
+                        into.append(typed_row)
     for (key, author), (pairing, rows) in by_para.items():
         if rows:
             _carry_paragraph(out, pairing, rows, current, author)

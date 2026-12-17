@@ -261,3 +261,58 @@ class Variants(unittest.TestCase):
                 root = settle(xml(merge(formatted(()), formatted(first), formatted(second)).docx), True)
                 kept = {tag for tag in set(first + second) if root.find(".//" + W + tag) is not None}
                 self.assertEqual(kept, set(first + second))
+
+
+def rolling(months_named, changed=None):
+    return paragraph(" ".join(f"{m} fee is GBP 100. Refund within {60 if m == changed else 30} days." for m in months_named) + " End.")
+
+
+def notes_in(order):
+    return docx(H, footnotes=[{"A": "Fee 30", "B": "Cap 50", "C": "Tax 70"}[n] for n in order])
+
+
+def fee_note(props):
+    return docx(H, footnotes=[run("Fee 30", props)])
+
+
+class Recheck(unittest.TestCase):
+    def test_a_month_keeps_its_change_when_the_schedule_rolls_on(self):
+        old = ["January", "February", "March"]
+        result = merge(rolling(old), rolling(old, "February"), current=rolling(["February", "March", "April"]))
+        self.assertEqual(re.findall(r"Refund within (\d+)", accepted(result)[0]), ["60", "30", "30"])
+
+    def test_an_untracked_deletion_beside_a_tracked_one_is_kept(self):
+        copy = paragraph(Del("extra ", "Bob"), "VAT is due on invoices issued in May.")
+        result = merge(paragraph("No extra VAT is due on invoices issued in May."), copy,
+                       current=paragraph("No extra VAT is due on invoices issued in June."))
+        self.assertEqual(accepted(result), ["VAT is due on invoices issued in June."])
+
+    def test_deletions_after_two_spaces_keep_their_authors_beside_another_edit(self):
+        copy = paragraph(Del("They", "Dee"), Ins("We", "Dee"), " must  ", Del("carefully ", "Bob"), Del("review and ", "Cyd"), "inspect it.")
+        result = merge(paragraph("They must  carefully review and inspect it."), copy)
+        for who in ("Bob", "Cyd", "Dee"):
+            with self.subTest(who):
+                self.assertEqual(reject(result.docx, who), reject(copy, who))
+
+    def test_two_people_typing_over_one_deletion_are_one_wording(self):
+        copy = terms(Del("30 days", "Bob"), Ins("60 ", "Cyd"), Ins("weeks", "Dee"))
+        settled = merge(terms("30 days"), copy, current=terms("60 weeks"))
+        self.assertEqual((settled.report["collisions"], accepted(settled)), ([], ["We allow 60 weeks from receipt."]))
+        clash = merge(terms("30 days"), copy, current=terms("45 months"))
+        self.assertEqual(accepted(clash), ["We allow 60 weeks from receipt."])
+
+    def test_a_new_note_follows_the_note_it_follows_in_the_copy(self):
+        for make, read in [(lambda s: endnotes(notes_in(s)), visible_endnotes), (notes_in, visible_notes)]:
+            with self.subTest(read.__name__):
+                result = merge(make("B"), make("BC"), current=make("AB"))
+                self.assertEqual(read(result), ["Fee 30", "Cap 50", "Tax 70"])
+
+    def test_a_note_shaded_otherwise_is_reported(self):
+        result = merge(BASE, fee_note('<w:shd w:val="clear" w:fill="FF0000"/>'), current=fee_note('<w:shd w:val="clear" w:fill="00FF00"/>'))
+        self.assertTrue(result.report["unplaced"])
+
+    def test_the_same_strike_written_two_ways_is_one_note(self):
+        for props in ['<w:strike w:val="1"/>', '<!-- kept --><w:strike/>']:
+            with self.subTest(props):
+                result = merge(BASE, fee_note(props), current=fee_note("<w:strike/>"))
+                self.assertEqual((result.report["unplaced"], visible_notes(result)), ([], ["Fee 30"]))

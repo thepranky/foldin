@@ -793,11 +793,24 @@ class _Writer:
         return run, etree.SubElement(run, W + f"{note.kind}Reference")
 
     def apply_note(self, item):
-        run, mark = self._note_run(item.note)
+        run, note_mark = self._note_run(item.note)
         wrapper = self._revision("ins", item.author, item.date)
         wrapper.append(run)
-        _Paragraph(self.elements[item.para_key]).place_after_offset(item.offset, [wrapper], outside_link=True, past_note=item.past_notes)
-        self.add_note(item.note, item.author, mark)
+        paragraph = _Paragraph(self.elements[item.para_key])
+        kind, _, number = (item.after_note or "").partition(":")
+        mark = next((m for m in paragraph.p.iter(W + kind + "Reference") if m.get(W + "id") == number), None) if item.after_note else None
+        if mark is not None:
+            # Right after the note it follows in the copy, past any new ones put there before it.
+            anchor = paragraph.out_of_link(paragraph.out_of_field(_climb(next(mark.iterancestors(W + "r")))))
+            following = anchor.getnext()
+            for _ in range(item.past_notes):
+                if following is None or next(following.iter(*NOTES), None) is None:
+                    break
+                anchor, following = following, following.getnext()
+            anchor.addnext(wrapper)
+        else:
+            paragraph.place_after_offset(item.offset, [wrapper], outside_link=True, past_note=item.past_notes)
+        self.add_note(item.note, item.author, note_mark)
 
     def _mark_paragraph(self, element, tag, author):
         properties = element.find(W + "pPr")
