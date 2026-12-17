@@ -228,6 +228,8 @@ class Collision:
     people: tuple = ()
     # The inputs of everyone in it, those whose same change was planned under another name included.
     inputs: tuple = ()
+    # For each side, (its input and author, as collision_sides groups them) -> the inputs of everyone who chose that wording.
+    owners: tuple = ()
 
 
 @dataclass(frozen=True)

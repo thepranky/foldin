@@ -142,6 +142,25 @@ class WriterIds(unittest.TestCase):
         output = checking._Output(raw, set(), "Foldin")
         self.assertEqual(output.view_for("body:0", 1, owners), "Payment within 60 days.")
 
+    def test_four_older_copies_with_two_wordings_each_keep_their_own(self):
+        """Tracked names that match no file name: who chose which wording comes from the clash, not from the names."""
+        from foldin import MergeInput, combine
+        from tests.test_fourth_review import DATE
+
+        def tracked(days, name):
+            return docx(P("Payment within ", Del("30", name), Ins(days, name), " days."))
+
+        for order in (("Bob", "Jo", "Cyd", "Sam"), ("Bob", "Jo", "Sam", "Cyd")):
+            with self.subTest(order=order):
+                copies = [tracked(days, name) for days, name in zip(("60", "90", "60", "90"), order)]
+                inputs = [MergeInput(a, c, a, "v1") for a, c in zip(["Anne", "Ben", "Cara", "Dan"], copies)]
+                with patch.object(checking, "failures", wraps=checking.failures) as check:
+                    result = combine(("v2", docx(P("Payment within 45 days."))), inputs, {"v1": docx(P("Payment within 30 days."))}, when=DATE)
+                owners = check.call_args.args[1].owners
+                output = checking._Output(result.docx, set(), "Foldin")
+                self.assertEqual([output.view_for("body:0", i, owners) for i in range(4)],
+                                 [f"Payment within {n} days." for n in (60, 90, 60, 90)])
+
     def test_shared_row_deletion_including_a_clash_over_a_changed_note(self):
         for cell in (0, 1):
             with self.subTest(cell=cell):

@@ -827,6 +827,9 @@ class _Writer:
 
     def _side_owners(self, collision, sides):
         """A shared wording has one representative. Someone with a different wording may share just one edit."""
+        chose = dict(collision.owners)
+        if chose and all((side[0].input, side[0].author) in chose for side in sides):
+            return [set(chose[side[0].input, side[0].author]) for side in sides]
         owners = [{side[0].input} for side in sides]
         if len(sides) == 1:
             owners[0].update(collision.inputs)

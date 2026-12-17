@@ -336,18 +336,20 @@ def _with_shared(collision, twins, text):
     same wording are shown as one side, in both names.
     """
     members = collision.members + [t for m in collision.members for t in twins.get(_identity(m), []) if t is not m]
-    sides, lost = {}, []  # wording -> (whose it is, the changes that make it)
+    sides, lost = {}, []  # wording -> (whose it is, the changes that make it, the inputs that chose it)
     for theirs in collision_sides(replace(collision, members=members)):
         ((author, wording),) = collision_versions(replace(collision, members=theirs), text)
-        people, shown = sides.setdefault(wording, ([], theirs))
+        people, shown, inputs = sides.setdefault(wording, ([], theirs, set()))
         people.append(author)
+        inputs.add(theirs[0].input)
         for item in theirs if shown is not theirs else ():
             same = next((m for m in shown if _identity(m) == _identity(item)), None)
             lost.extend(differences(same, item) if same is not None else ())
-    out = [replace(m, author=joined_names(people)) for people, theirs in sides.values() for m in theirs]
-    names = [who for people, _ in sides.values() for who in people]
+    out = [replace(m, author=joined_names(people)) for people, theirs, _ in sides.values() for m in theirs]
+    names = [who for people, _, _ in sides.values() for who in people]
+    owners = tuple(((theirs[0].input, joined_names(people)), tuple(sorted(inputs))) for people, theirs, inputs in sides.values())
     return replace(collision, members=sorted(out, key=lambda m: m.input), people=tuple(dict.fromkeys(names)),
-                   inputs=tuple(sorted({m.input for m in members}))), lost
+                   inputs=tuple(sorted({m.input for m in members})), owners=owners), lost
 
 
 def _keep_rows(changesets, depth_of):
