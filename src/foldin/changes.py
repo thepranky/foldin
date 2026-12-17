@@ -817,7 +817,7 @@ def _pair_edits(index, pairing, author, before, after):
             continue
         start, end = to_raw(pairing.ib, len(base.text), a1), to_raw(pairing.ib, len(base.text), a2)
         cs, ce = to_raw(pairing.ic, len(copy.text), b1), to_raw(pairing.ic, len(copy.text), b2)
-        spans = [s for s in copy.deleted if cs <= s.offset <= ce]
+        spans = [s for s in copy.deleted if cs <= s.offset <= ce] or _struck_beside(copy, cs, ce)
         # A retyped phrase keeps some of its words, so the deletion may sit a few words away from the word that differs.
         # Text next to the gap that someone inserted with tracking shows who made the change.
         beside = [a for a in copy.inserted_by[max(0, cs - 1):ce + 1] if a is not None]
@@ -845,6 +845,18 @@ def _pair_edits(index, pairing, author, before, after):
                                                 if s2 < n.offset < e2 or n.offset == s2 == cs and start != end)))
                 start = end
     return edits, automatic
+
+
+def _struck_beside(copy, start, end):
+    """Tracked deletions just across a space from where the comparison put a deletion.
+
+    Word takes out a word with the space after it; the comparison may take the space before it instead.
+    """
+    while start > 0 and copy.text[start - 1].isspace():
+        start -= 1
+    while end < len(copy.text) and copy.text[end].isspace():
+        end += 1
+    return [s for s in copy.deleted if start <= s.offset <= end]
 
 
 def _same_look(copy, looks, start, end):

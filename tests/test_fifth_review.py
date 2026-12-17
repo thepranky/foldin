@@ -6,7 +6,7 @@ from zipfile import ZipFile
 from lxml import etree
 
 from foldin.reading import W
-from tests.fixtures import P, T, docx
+from tests.fixtures import Del, P, T, docx
 from tests.test_carry import settle
 from tests.test_fourth_review import BASE, D, F, H, merge, rows, xml
 
@@ -211,6 +211,25 @@ class Repeated(unittest.TestCase):
         moved = P("Payment is due monthly by transfer.")
         result = merge(docx(A, B, moved), docx(A, P("Payment within 60 days."), B, moved), current=docx(A, moved, B))
         self.assertEqual(result.report["collisions"], [])
+
+
+
+class Deleters(unittest.TestCase):
+    BASE = docx(P("Pay within thirty days of the invoice."))
+
+    def struck(self, *parts):
+        result = merge(self.BASE, docx(P(*parts)))
+        out = []
+        for mark in xml(result.docx).iter(W + "del"):
+            text = "".join(t.text or "" for t in mark.iter(W + "delText"))
+            if out and out[-1][0] == mark.get(W + "author"):
+                out[-1] = (out[-1][0], out[-1][1] + text)
+            else:
+                out.append((mark.get(W + "author"), text))
+        return out
+
+    def test_a_tracked_deletion_with_the_space_after_it_keeps_its_author(self):
+        self.assertEqual([a for a, _ in self.struck("Pay within ", Del("thirty days ", "Bob"), "of the invoice.")], ["Bob"])
 
 
 if __name__ == "__main__":
