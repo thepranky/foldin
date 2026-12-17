@@ -316,3 +316,55 @@ class Recheck(unittest.TestCase):
             with self.subTest(props):
                 result = merge(BASE, fee_note(props), current=fee_note("<w:strike/>"))
                 self.assertEqual((result.report["unplaced"], visible_notes(result)), ([], ["Fee 30"]))
+
+
+def dated(months, changed=None):
+    lines = " ".join(f"2027-{m:02}-01. Refund within {75 if m == changed else 21} days." for m in months)
+    return docx(T([[lines + " End."]]))
+
+
+def note_revision(number):
+    return fee_note(f'<w:strike/><w:rPrChange w:id="{number}" w:author="Ed" w:date="2026-11-01T00:00:00Z"><w:rPr/></w:rPrChange>')
+
+
+class LastRecheck(unittest.TestCase):
+    def test_a_dated_line_keeps_its_change_when_the_dates_roll_on(self):
+        for old, now, changed, expected in [((1, 2, 3), (2, 3, 4), 2, ["75", "21", "21"]), ((1, 2), (2, 3), 2, ["75", "21"]),
+                                            ((1, 2, 3), (2, 3, 4), 3, ["21", "75", "21"])]:
+            with self.subTest(old=old, changed=changed):
+                result = merge(dated(old), dated(old, changed), current=dated(now))
+                self.assertEqual(re.findall(r"within (\d+)", accepted(result)[0]), expected)
+
+    def test_notes_added_on_both_sides_of_one_keep_the_copy_order(self):
+        for make, read in [(lambda s: endnotes(notes_in(s)), visible_endnotes), (notes_in, visible_notes)]:
+            for current in (None, "B"):
+                with self.subTest(read.__name__, current=current):
+                    result = merge(make("B"), make("ABC"), current=make(current) if current else None)
+                    self.assertEqual(read(result), ["Fee 30", "Cap 50", "Tax 70"])
+
+    def test_interleaved_typists_keep_the_copy_order(self):
+        copy = terms(Del("500", "Bob"), Ins("1", "Cyd"), Ins("2", "Dee"), Ins("3", "Cyd"), " days")
+        same = merge(terms("500 days"), copy, current=terms("123 days"))
+        self.assertEqual((same.report["collisions"], accepted(same)), ([], ["We allow 123 days from receipt."]))
+        other = merge(terms("500 days"), copy, current=terms("132 days"))
+        self.assertEqual([[w["text"] for w in c["wordings"]] for c in other.report["collisions"]], [["123"]])
+
+    def test_the_first_typist_at_a_deletion_owns_the_wording(self):
+        copy = paragraph("Pay ", Ins("early ", "Dee"), "today. We allow ", Del("30 days", "Bob"),
+                         Ins("60 ", "Cyd"), Ins("weeks", "Dee"), " from receipt.")
+        result = merge(paragraph("Pay today. We allow 30 days from receipt."), copy,
+                       current=paragraph("Pay today. We allow 45 months from receipt."))
+        self.assertEqual([[(w["author"], w["text"].strip()) for w in c["wordings"]] for c in result.report["collisions"]],
+                         [[("Cyd", "60 weeks")]])
+
+    def test_a_note_differing_only_in_revision_id_is_the_same_note(self):
+        result = merge(BASE, note_revision(22), current=note_revision(23))
+        self.assertEqual(result.report["unplaced"], [])
+
+    def test_an_edit_follows_the_sentence_with_pending_changes_not_a_later_copy_of_it(self):
+        north, action, south, last = ("North depot accepts shipments. ", "Inspect all inbound crates before departure. ",
+                                      "South depot accepts crates sealed with red tape. ", "Record the shipment.")
+        copy = paragraph(north, action.replace("before", "after"), south, last)
+        current = paragraph(north, Del("Inspect", "Zed"), Ins("Weigh", "Zed"), action[7:], south.replace("red", "blue"), action, last)
+        result = merge(paragraph(north, action, south, last), copy, current=current)
+        self.assertEqual(reject(result.docx, "Zed"), [north + action.replace("before", "after") + south.replace("red", "blue") + action + last])

@@ -63,6 +63,22 @@ def _paras_of(block):
     return getattr(block, "paras", None) or ([] if hasattr(block, "paras") else [block])
 
 
+def _before_review(para, index):
+    """For a paragraph with tracked changes waiting for review: what a span of its normalized text read before them."""
+    if para.text == para.original:
+        return None
+
+    def read(start, end):
+        raw_start, raw_end = to_raw(index, len(para.text), start), to_raw(index, len(para.text), end)
+        out = []
+        for at in range(raw_start, raw_end + (raw_end == len(para.text))):
+            out += [d.text for d in para.deleted if d.offset == at]
+            if at < raw_end and not para.in_revision[at]:
+                out.append(para.text[at])
+        return " ".join(normalize("".join(out))[0].split())
+    return read
+
+
 def _map(base, current):
     """Old paragraph key -> Pairing (current as base side), and old key -> nearest current key at or before it,
     and old story name -> current story name (Word renumbers notes), and what was added since: (story, key of the paragraph before that both have) -> paragraphs, rows and tables."""
@@ -83,7 +99,7 @@ def _map(base, current):
                 shared.add(now.index)
                 nb, ib = normalize(now.text)
                 nc, ic = normalize(old.text)
-                pairings[old.key] = Pairing(now, old, nb, ib, nc, ic, char_opcodes(nb, nc))
+                pairings[old.key] = Pairing(now, old, nb, ib, nc, ic, char_opcodes(nb, nc, _before_review(now, ib)))
                 before[old.key] = now.key
             elif step.action == "insert":
                 before[old.key] = now.key if now is not None else None
@@ -531,6 +547,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                     changes.ignored)
     _carry_others(out, changes, pairings, names, base, current)
     lost, by_para, reached, gone, fresh, waiting, led = {}, {}, {}, [], [], {}, {}
+    sequence = {}
     new_keys = {p.key for rows in added.values() for b in rows for p in _paras_of(b)}  # all the current version added, before any is matched
     for item in changes.edits:
         if isinstance(item, ParaInsert) and item.story not in names:
@@ -599,7 +616,9 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             continue
         hit = [r for r in regions if _collides(pairing.copy.text, item.start, item.end, r[0], r[1])]
         # One person at a time: a combined draft holds several people's changes, and each keeps their own version.
-        by_para.setdefault((item.para_key, item.author), (pairing, []))[1].append((item, hit))
+        row = (item, hit)
+        sequence[id(row)] = len(sequence)  # where it is in the copy, for wordings that gather several people's rows
+        by_para.setdefault((item.para_key, item.author), (pairing, []))[1].append(row)
     _carry_moved(out, gone, changes, base, base_paras, added, current)
     _rival_clauses(out, fresh, added, base_paras, pairings, current)
     _drop_returns(out, current_paras, current)
@@ -609,9 +628,12 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             if row not in rows:
                 continue
             typed = lambda r: isinstance(r[0], Edit) and r[0].text and row[0].start <= r[0].start <= row[0].end  # noqa: E731
-            typists = [a for (k, a), (_, more) in by_para.items() if k == key and a != author and any(map(typed, more))]
+            typists = sorted((min(sequence[id(r)] for r in more if typed(r)), a) for (k, a), (_, more) in by_para.items()
+                             if k == key and a != author and any(map(typed, more)))
+            typists = [a for _, a in typists]
             if typists:
-                # Several people may have typed the new words: they are all one wording, under the first of them.
+                # Several people may have typed the new words: they are all one wording, under the first of them,
+                # in the order the copy has them.
                 rows.remove(row)
                 into = by_para[key, typists[0]][1]
                 into.append(row)
@@ -620,6 +642,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                     for typed_row in [r for r in more if typed(r)]:
                         more.remove(typed_row)
                         into.append(typed_row)
+                into.sort(key=lambda r: sequence[id(r)])
     for (key, author), (pairing, rows) in by_para.items():
         if rows:
             _carry_paragraph(out, pairing, rows, current, author)

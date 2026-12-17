@@ -493,8 +493,9 @@ def note_layout(raw):
 
 
 def _setting_look(node):
-    """One formatting setting with all it says: on written as "1" or "true" or not at all is the same."""
-    values = dict(node.attrib)
+    """One formatting setting with all it says: on written as "1" or "true" or not at all is the same.
+    Revision numbers and editing session marks are each file's own bookkeeping, not part of the look."""
+    values = {k: v for k, v in node.attrib.items() if k != W + "id" and not etree.QName(k).localname.startswith("rsid")}
     if values.get(W + "val") in {"1", "true", "on"}:
         del values[W + "val"]
     elif values.get(W + "val") in {"false", "off"}:
@@ -566,14 +567,24 @@ FIGURES = re.compile(r"\d+(?:[.,]\d+)*")
 LINE_UP = 10_000  # sentences on one side times the other, beyond which the plain comparison lines them up
 
 
-def _line_up(a, b):
+def _line_up(a, b, was_a=None):
     """Opcodes between two lists of sentences, lined up so that the sentences facing each other are as alike as can be:
-    February's fee faces February's, not January's, and its "Pay 200." stays with it even where January now says the same."""
+    February's fee faces February's, not January's, and its "Pay 200." stays with it even where January now says the same.
+
+    ``was_a``, if given, is what each sentence of ``a`` read before its tracked changes still waiting for review:
+    a sentence that read like one of ``b`` is that sentence, changed since, and not a later copy of it elsewhere."""
+    # Sentences the same at the start or the end face each other, unless they come more than once: the last
+    # "Refund within 21 days." belongs to whichever date it follows, and the dates may have moved on.
+    once_a, once_b = Counter(a), Counter(b)
+
+    def fixed(x):
+        return once_a[x] == 1 == once_b[x]
+
     lo = 0
-    while lo < min(len(a), len(b)) and a[lo] == b[lo]:
+    while lo < min(len(a), len(b)) and a[lo] == b[lo] and fixed(a[lo]):
         lo += 1
     hi = 0
-    while hi < min(len(a), len(b)) - lo and a[-1 - hi] == b[-1 - hi]:
+    while hi < min(len(a), len(b)) - lo and a[-1 - hi] == b[-1 - hi] and fixed(a[-1 - hi]):
         hi += 1
     middle_a, middle_b = a[lo:len(a) - hi], b[lo:len(b) - hi]
     n, m = len(middle_a), len(middle_b)
@@ -585,43 +596,57 @@ def _line_up(a, b):
     figures_b = [FIGURES.sub("#", " ".join(y.split())) for y in middle_b]
     likeness = {}
 
+    def was(i, j):
+        if was_a is None:
+            return False
+        before = was_a[lo + i]
+        return before != " ".join(middle_a[i].split()) and before == " ".join(middle_b[j].split())
+
     def alike(i, j):
-        # The same sentence with other figures is nearly the same one: February's fee of 100 or of 200.
+        if was(i, j):
+            return 3.0
+        # The same sentence with other figures is likely the same one: February's fee of 100 or of 200.
         # Other words make it another sentence, however many words it shares: January's fee is not February's.
         if (i, j) not in likeness:
             total = len(words_a[i]) + len(words_b[j])
             shared = 2 * len(words_a[i] & words_b[j]) / total if total else 0.0
-            likeness[i, j] = 0.99 if figures_a[i] == figures_b[j] else 0.1 * shared
+            likeness[i, j] = 0.4 if figures_a[i] == figures_b[j] else 0.1 * shared
         return likeness[i, j]
 
-    same = 1.0  # a sentence the same on both sides; alike ones count by how much they share
+    # A sentence the same on both sides counts most where each side has it once: "2027-02-01." marks its place,
+    # "Refund within 21 days." could be any month's. Alike ones count by how much they share.
+    def same(i):
+        return 2.0 if fixed(middle_a[i]) else 1.0
+
     best = [[0.0] * (m + 1) for _ in range(n + 1)]
     for i in range(n - 1, -1, -1):
         for j in range(m - 1, -1, -1):
-            best[i][j] = max(best[i + 1][j + 1] + (same if middle_a[i] == middle_b[j] else alike(i, j)), best[i + 1][j], best[i][j + 1])
-    pairs, i, j = [(k, k) for k in range(lo)], 0, 0
+            best[i][j] = max(best[i + 1][j + 1] + (same(i) if middle_a[i] == middle_b[j] else alike(i, j)), best[i + 1][j], best[i][j + 1])
+    pairs, i, j = [(k, k, "equal") for k in range(lo)], 0, 0
     while i < n and j < m:
-        if middle_a[i] == middle_b[j] and best[i][j] == best[i + 1][j + 1] + same:
-            pairs.append((lo + i, lo + j))
+        if middle_a[i] == middle_b[j] and best[i][j] == best[i + 1][j + 1] + same(i):
+            pairs.append((lo + i, lo + j, "equal"))
             i, j = i + 1, j + 1
         elif middle_a[i] != middle_b[j] and best[i][j] == best[i + 1][j + 1] + alike(i, j):
+            if was(i, j):
+                pairs.append((lo + i, lo + j, "replace"))  # compared on its own, not with its neighbours
             i, j = i + 1, j + 1
         elif best[i][j] == best[i + 1][j]:
             i += 1
         else:
             j += 1
-    pairs += [(len(a) - hi + k, len(b) - hi + k) for k in range(hi)]
+    pairs += [(len(a) - hi + k, len(b) - hi + k, "equal") for k in range(hi)]
     out, i, j = [], 0, 0
-    for x, y in [*pairs, (len(a), len(b))]:
+    for x, y, kind in [*pairs, (len(a), len(b), None)]:
         if x > i or y > j:
             out.append(("replace" if x > i and y > j else "delete" if x > i else "insert", i, x, j, y))
         if x < len(a):
-            out.append(("equal", x, x + 1, y, y + 1))
+            out.append((kind, x, x + 1, y, y + 1))
         i, j = x + 1, y + 1
     return out
 
 
-def _by_sentence(ta, tb):
+def _by_sentence(ta, tb, was_a=None):
     """Token opcodes, lining up whole sentences first.
 
     Word by word, the same sentence in two places of a schedule can match the
@@ -635,7 +660,7 @@ def _by_sentence(ta, tb):
     whole_a = ["".join(ta[s:e]) for s, e in zip(sa, sa[1:])]  # exactly: a space more is a change
     whole_b = ["".join(tb[s:e]) for s, e in zip(sb, sb[1:])]  # exactly: a space more is a change
     out = []
-    for tag, i1, i2, j1, j2 in _line_up(whole_a, whole_b):
+    for tag, i1, i2, j1, j2 in _line_up(whole_a, whole_b, was_a and [was_a(s, e) for s, e in zip(sa, sa[1:])]):
         a1, a2, b1, b2 = sa[i1], sa[i2], sb[j1], sb[j2]
         if tag == "equal":
             out.append(("equal", a1, a2, b1, b2))
@@ -654,8 +679,9 @@ def _by_sentence(ta, tb):
     return joined
 
 
-def char_opcodes(a, b):
-    """Token-level opcodes between normalized strings, as character offsets."""
+def char_opcodes(a, b, was_a=None):
+    """Token-level opcodes between normalized strings, as character offsets. ``was_a``, if given, gives what a span of
+    ``a`` (character offsets) read before its tracked changes still waiting for review."""
     ta, tb = tokens(a), tokens(b)
     oa, ob = [0], [0]
     for token in ta:
@@ -663,7 +689,7 @@ def char_opcodes(a, b):
     for token in tb:
         ob.append(ob[-1] + len(token))
     return _joined([(tag, oa[i1], oa[i2], ob[j1], ob[j2])
-                    for tag, i1, i2, j1, j2 in _by_sentence(ta, tb)], a)
+                    for tag, i1, i2, j1, j2 in _by_sentence(ta, tb, was_a and (lambda s, e: was_a(oa[s], oa[e])))], a)
 
 
 @dataclass
@@ -1401,7 +1427,8 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
             change = new_element.find(f"{W}pPr/{W}pPrChange")
             who, date = (change.get(W + "author", ""), change.get(W + "date")) if change is not None else (author, None)
             others.append(Layout(input, name, b.key, tuple(settings), who, date, c.text))
-    _note_changes(input, base, copy, copy_package, pairings, holders, removed_notes, new_notes, edits, others, report, author)
+    _note_changes(input, base, copy, copy_package, pairings, holders, removed_notes, new_notes, edits, others, report, author,
+                  {b: a for a, b in stories if a is not None and b is not None})
     both = [(a, b) for a, b in stories if a is not None and b is not None]
     for name, key, change, wording in document_changes(base, copy, base_package, copy_package, both):
         report(name, key, change, wording)
@@ -1431,7 +1458,7 @@ def _note_moved(before, after, pairings):
     return bool(para.text[min(at, ref.offset):max(at, ref.offset)].strip())
 
 
-def _note_changes(input, base, copy, package, pairings, holders, removed, new, edits, others, report, author):
+def _note_changes(input, base, copy, package, pairings, holders, removed, new, edits, others, report, author, as_base):
     """Footnotes added to, or taken out of, paragraphs that stay. Notes in new or deleted paragraphs go with them."""
     kept = {p.base.key for p in pairings.values()}
     for name in removed:
@@ -1460,7 +1487,8 @@ def _note_changes(input, base, copy, package, pairings, holders, removed, new, e
             pairing = pairings[para.key]
             earlier = [r for r in para.notes[:next(n for n, r in enumerate(para.notes) if r is ref)] if r.offset == ref.offset]
             old = [n for n, r in enumerate(earlier) if f"{r.kind}:{r.id}" not in new]
-            follows = f"{earlier[old[-1]].kind}:{earlier[old[-1]].id}" if old else None
+            # Named as in the base version: Word numbers notes afresh in each copy.
+            follows = as_base.get(f"{earlier[old[-1]].kind}:{earlier[old[-1]].id}") if old else None
             others.append(NoteInsert(input, pairing.base.story, pairing.base.key, pairing.base_position(ref.offset, end=True), note, ref.author or author, None,
                                      after_note=follows, past_notes=len(earlier) - (old[-1] + 1 if old else 0)))
     edits[:] = [replace(e, notes=tuple((at, inside[found]) for at, found in e.notes if found in inside)) if isinstance(e, Edit) and e.notes else e for e in edits]
