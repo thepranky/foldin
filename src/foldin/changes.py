@@ -471,6 +471,53 @@ def _shape(node, words):
     return ("block", tuple(s for part in _inside(node, [W + "p", W + "tbl"]) if (s := _shape(part, words)) is not None))
 
 
+SENTENCE_END = {".", ";", "!", "?"}
+
+
+def _sentences(words):
+    """Where each sentence of a token list starts, and the end. A sentence starts at the first word after a full stop."""
+    starts, ended = [0], False
+    for at, word in enumerate(words):
+        if not word.isspace():
+            if ended and at:
+                starts.append(at)
+            ended = word in SENTENCE_END
+    return [*starts, len(words)]
+
+
+def _by_sentence(ta, tb):
+    """Token opcodes, lining up whole sentences first.
+
+    Word by word, the same sentence in two places of a schedule can match the
+    wrong one when the figures around it have changed: a refund period of one
+    month would land in another. A sentence that is the same on both sides
+    stays with its own; only the sentences that differ are compared word by word.
+    """
+    sa, sb = _sentences(ta), _sentences(tb)
+    if len(sa) < 3 or len(sb) < 3:
+        return SequenceMatcher(None, ta, tb, autojunk=False).get_opcodes()
+    whole_a = ["".join(ta[s:e]) for s, e in zip(sa, sa[1:])]  # exactly: a space more is a change
+    whole_b = ["".join(tb[s:e]) for s, e in zip(sb, sb[1:])]  # exactly: a space more is a change
+    out = []
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, whole_a, whole_b, autojunk=False).get_opcodes():
+        a1, a2, b1, b2 = sa[i1], sa[i2], sb[j1], sb[j2]
+        if tag == "equal":
+            out.append(("equal", a1, a2, b1, b2))
+            continue
+        out += [(t, x1 + a1, x2 + a1, y1 + b1, y2 + b1) for t, x1, x2, y1, y2 in SequenceMatcher(None, ta[a1:a2], tb[b1:b2], autojunk=False).get_opcodes()]
+    joined = []
+    for tag, a1, a2, b1, b2 in out:
+        if a1 == a2 and b1 == b2:
+            continue
+        if joined and (joined[-1][0] == "equal") == (tag == "equal"):
+            _, p1, _, q1, _ = joined.pop()
+            a1, b1 = p1, q1
+            if tag != "equal":
+                tag = "replace" if a1 != a2 and b1 != b2 else "delete" if a1 != a2 else "insert"
+        joined.append((tag, a1, a2, b1, b2))
+    return joined
+
+
 def char_opcodes(a, b):
     """Token-level opcodes between normalized strings, as character offsets."""
     ta, tb = tokens(a), tokens(b)
@@ -480,7 +527,7 @@ def char_opcodes(a, b):
     for token in tb:
         ob.append(ob[-1] + len(token))
     return _joined([(tag, oa[i1], oa[i2], ob[j1], ob[j2])
-                    for tag, i1, i2, j1, j2 in SequenceMatcher(None, ta, tb, autojunk=False).get_opcodes()], a)
+                    for tag, i1, i2, j1, j2 in _by_sentence(ta, tb)], a)
 
 
 @dataclass

@@ -6,7 +6,7 @@ from zipfile import ZipFile
 from lxml import etree
 
 from foldin.reading import W
-from tests.fixtures import T, docx
+from tests.fixtures import P, T, docx
 from tests.test_carry import settle
 from tests.test_fourth_review import BASE, D, F, H, merge, rows, xml
 
@@ -100,6 +100,30 @@ class Layout(unittest.TestCase):
     def test_a_clash_with_the_current_version_says_which_column(self):
         result = merge(table(), table(["", "60"]), current=table(["45", ""]))
         self.assertIn('Current version: "45 | "', result.report["collisions"][0]["note"])
+
+
+
+class Schedules(unittest.TestCase):
+    def schedule(self, special, refund=-1):
+        months = ["January", "February", "March", "April", "May", "June"]
+        return " ".join(f"{m} fee is GBP {200 if k == special else 100}. Refund within {60 if k == refund else 30} days. "
+                        f"{m} cap GBP {210 if k == special else 110}." for k, m in enumerate(months))
+
+    def test_a_change_stays_in_its_own_month_when_figures_were_swapped_around_it(self):
+        for changed in range(6):
+            for swapped in range(6):
+                if changed != swapped:
+                    with self.subTest(changed=changed, swapped=swapped):
+                        result = merge(docx(P(self.schedule(changed))), docx(P(self.schedule(changed, changed))),
+                                       current=docx(P(self.schedule(swapped))))
+                        text = "".join(t.text or "" for t in settle(xml(result.docx), True).iter(W + "t"))
+                        self.assertEqual(text, self.schedule(swapped, changed))
+
+    def test_a_note_added_after_the_last_sentence_keeps_its_space(self):
+        result = merge(docx(P("One rule applies. The parties agree in writing.")),
+                       docx(P("One rule applies. The parties agree in writing. [Note: check this.]")))
+        text = "".join(t.text or "" for t in settle(xml(result.docx), True).iter(W + "t"))
+        self.assertEqual(text, "One rule applies. The parties agree in writing. [Note: check this.]")
 
 
 if __name__ == "__main__":
