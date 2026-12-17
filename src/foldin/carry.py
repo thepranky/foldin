@@ -99,7 +99,7 @@ def _map(base, current):
                 shared.add(now.index)
                 nb, ib = normalize(now.text)
                 nc, ic = normalize(old.text)
-                pairings[old.key] = Pairing(now, old, nb, ib, nc, ic, char_opcodes(nb, nc, _before_review(now, ib)))
+                pairings[old.key] = Pairing(now, old, nb, ib, nc, ic, char_opcodes(nb, nc, _before_review(now, ib)), step.doubtful)
                 before[old.key] = now.key
             elif step.action == "insert":
                 before[old.key] = now.key if now is not None else None
@@ -109,6 +109,14 @@ def _map(base, current):
             last = max((i for i in shared if i < _paras_of(block)[0].index), default=None)
             added.setdefault((current_name, current_story.paras[last].key if last is not None else None), []).append(block)
     return pairings, before, names, added
+
+
+def _in_struck_row(current, story, key):
+    """Whether the clause is in a table row that the current version deletes with tracking."""
+    view = current.stories[story]
+    para = next((p for p in view.paras if p.key == key), None)
+    row = next(para.element(view).iterancestors(W + "tr"), None) if para is not None else None
+    return row is not None and row.find(f"{W}trPr/{W}del") is not None
 
 
 def _regions(pairing):
@@ -560,6 +568,11 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                 out.unplaced.append(Unplaced(changes.input, item.author, item.story, before.get(item.after_key), item.text, "paragraph removed since"))
                 continue
             after = before.get(item.after_key) if item.after_key else None
+            if item.kind == "para" and item.depth and after is not None and _in_struck_row(current, item.story, after):
+                # The current version takes the whole row out with tracking: the new clause would go out with it.
+                out.unplaced.append(Unplaced(changes.input, item.author, item.story, after, item.text, f"Change by {item.author}",
+                                             "the current version deletes this row with tracking"))
+                continue
             gap = (item.story, after)
             leading = None
             if item.before and after is not None:
@@ -605,6 +618,11 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             _carry_format(out, item, pairing, current)
             continue
         now = pairing.base
+        if pairing.doubtful and isinstance(item, (Edit, ParaDelete)):
+            # The clause reads like others around a part only one version has: it can't be told which of them it is now.
+            out.unplaced.append(Unplaced(changes.input, item.author, now.story, None, apply_edits(pairing.copy.text, [item]) if isinstance(item, Edit) else pairing.copy.text,
+                                         f"Change by {item.author}", "the clause reads like others nearby, so where it is now is unclear"))
+            continue
         regions = _regions(pairing)
         if isinstance(item, ParaDelete):
             placed = replace(item, para_key=now.key, row=(before.get(item.row) or now.key) if item.row else None)
@@ -614,9 +632,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             else:
                 out.edits.append(placed)
             continue
-        element = now.element(current.stories[now.story])
-        row_element = next(element.iterancestors(W + "tr"), None)
-        if isinstance(item, Edit) and row_element is not None and row_element.find(f"{W}trPr/{W}del") is not None:
+        if isinstance(item, Edit) and _in_struck_row(current, now.story, now.key):
             # The current version takes the whole row out with tracking: the change would go out with it.
             out.unplaced.append(Unplaced(changes.input, item.author, now.story, now.key, apply_edits(pairing.copy.text, [item]),
                                          f"Change by {item.author}", "the current version deletes this row with tracking"))
@@ -659,12 +675,16 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         out.unplaced.append(Unplaced(changes.input, first.author, para.story, None, apply_edits(para.text, edits),
                                      "paragraph removed since"))
     there = {(c.para_key, c.start, c.end, c.author, normalize(c.text)[0]) for c in current.comments}
+    # A comment on words the current version has added too: it is there if it is on those words.
+    on_words = {(c.para_key, current_paras[c.para_key].text[c.start:c.end], c.author, normalize(c.text)[0])
+                for c in current.comments if c.para_key in current_paras and c.start < c.end}
     for comment in changes.comments:
         pairing = pairings.get(comment.para_key)
         if pairing is not None:
             start = pairing.base_position(comment.start)
             end = max(start, pairing.base_position(comment.end, end=True))
-            if (pairing.base.key, start, end, comment.ref.author, normalize(comment.ref.text)[0]) in there:
+            said = (comment.ref.author, normalize(comment.ref.text)[0])
+            if (pairing.base.key, start, end, *said) in there or comment.new_words and (pairing.base.key, comment.new_words, *said) in on_words:
                 out.duplicates += 1  # the current version already has this comment here
                 continue
             out.comments.append(replace(comment, para_key=pairing.base.key, start=start, end=end))

@@ -23,7 +23,7 @@ UNRELATED_BELOW = 0.5
 # than this share of the distance between those versions.
 CLOSE_CALL_SHARE = 0.25
 # Above this many token pairs, a changed block is compared by word counts instead.
-EXACT_LIMIT = 4_000_000
+EXACT_LIMIT = 250_000
 
 
 @dataclass(frozen=True)
@@ -44,14 +44,15 @@ def _matched(a, b):
 
 
 def _words(text):
-    return [t for t in tokens(text) if any(c.isalnum() for c in t)]
+    return [t for t in tokens(text) if not t.isspace()]
 
 
 def distance(a, b):
     """(tokens that differ, total tokens) between two documents given as lists of normalized paragraphs."""
     differ, total = 0, 0
-    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        # Words only: spaces and full stops are in every document.
+    # In a long document, lines found all over it (a price in every row) only slow the line-up, so they don't lead it.
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b).get_opcodes():
+        # Spaces are in every document, so they say nothing about whether this is a copy of it.
         ta, tb = _words(" ".join(a[i1:i2])), _words(" ".join(b[j1:j2]))
         total += len(ta) + len(tb)
         if tag != "equal":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_right
 from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
 
 from lxml import etree
 
@@ -147,12 +148,32 @@ def _moved_word_for_word(changes, para):
     """The new clause in a copy that says exactly what ``para`` said, away from where it was: a short clause moved."""
     plain = normalize(para.text)[0]
     return next((i for i in changes if isinstance(i, ParaInsert) and i.kind == "para" and i.story == para.story and
-                 len(plain.split()) > 1 and _reads(i.text)[0] == plain and para_index(i.after_key) not in {para.index, para.index - 1}), None)
+                 plain and _reads(i.text)[0] == plain and para_index(i.after_key) not in {para.index, para.index - 1}), None)
+
+
+ROW_ALIKE = 0.6
 
 
 def _row_moved_to(changes, row, text):
-    """Where a copy puts a table row it took out: a new row with the same words in each cell."""
-    return next((i for i in changes if isinstance(i, ParaInsert) and i.kind == "row" and normalize(i.text)[0] == text and i.after_key != row), None)
+    """Where a copy puts a table row it took out: a new row with the same cells, or much the same words in them."""
+    rows = [(i, normalize(i.text)[0]) for i in changes if isinstance(i, ParaInsert) and i.kind == "row" and i.after_key != row]
+    same = next((i for i, words in rows if words == text), None)
+    if same is not None:
+        return same
+    cells = text.count(" | ")
+    alike = [(SequenceMatcher(None, words, text, autojunk=False).ratio(), i) for i, words in rows if words.count(" | ") == cells]
+    best = max(alike, default=None, key=lambda found: found[0])
+    return best[1] if best is not None and best[0] >= ROW_ALIKE else None
+
+
+def _moves(item, people, by_input, paras):
+    """Whether a clause several people took out was moved, by somebody at least."""
+    words = len(paras[item.para_key].text.split())
+    if words >= SENTENCE_WORDS:
+        return True
+    # A one-word label counts as moved only when everybody put it somewhere: taking it out is no move.
+    word_for_word = (_moved_word_for_word(by_input[m.input].edits, paras[m.para_key]) for m in people)
+    return (any if words > 1 else all)(word_for_word)
 
 
 def _split_moves(placed, changesets, shared_by, paras):
@@ -179,8 +200,7 @@ def _split_moves(placed, changesets, shared_by, paras):
             continue
         people = shared_by(item) if isinstance(item, ParaDelete) and not item.row else [item]
         # Short lines, such as "[Reserved]", come and go without being moved, unless somebody put the same words back elsewhere.
-        moves = len(people) > 1 and (len(paras[item.para_key].text.split()) >= SENTENCE_WORDS or
-                                     any(_moved_word_for_word(by_input[m.input].edits, paras[m.para_key]) for m in people))
+        moves = len(people) > 1 and _moves(item, people, by_input, paras)
         places = {(to.after_key, to.before, to.depth) if (to := _moved_to(by_input[m.input].edits, paras[m.para_key])) is not None else None for m in people} if moves else {None}
         if len(places) > 1:
             found.append(Collision(item.story, item.para_key, 0, len(paras[item.para_key].text), sorted(people, key=lambda m: m.input), False,
@@ -472,7 +492,8 @@ def _once(comments, inputs):
     for index in dict.fromkeys(c.input for c in comments):
         here = {}
         for comment in [c for c in comments if c.input == index]:
-            key = (comment.story, comment.para_key, comment.start, comment.end, comment.ref.author, normalize(comment.ref.text)[0], comment.parent_key)
+            key = (comment.story, comment.para_key, comment.start, comment.end, comment.new_words, comment.ref.author, normalize(comment.ref.text)[0],
+                   comment.parent_key)
             here[key] = here.get(key, 0) + 1
             if here[key] > kept.get(key, 0):
                 kept[key] = here[key]

@@ -42,6 +42,7 @@ class Step:
     in_cell: bool = False
     author: str | None = None
     skip: list = field(default_factory=list)  # for "table": rows only one side has
+    doubtful: bool = False  # a "pair" among lines that read alike, beside lines only one side has: it may be another of them
 
 
 def _mark(row, tags):
@@ -103,9 +104,9 @@ def _paragraph_steps(base, copy, previous, in_cell):
             return Step(action, first, item, before=True, in_cell=True)
         return Step(action, after, item, in_cell=in_cell)
 
-    steps, at = [], {}
-    for action, b, c in align([p for p in base if not isinstance(p, Table)], [p for p in copy if not isinstance(p, Table)]):
-        step = insertion(action, b, c) if action == "insert" else Step(action, b, c, in_cell=in_cell)
+    steps, at, doubtful = [], {}, set()
+    for action, b, c in align([p for p in base if not isinstance(p, Table)], [p for p in copy if not isinstance(p, Table)], doubtful):
+        step = insertion(action, b, c) if action == "insert" else Step(action, b, c, in_cell=in_cell, doubtful=id(c) in doubtful)
         if c is not None:
             at[id(c)] = step
         steps.append(step)

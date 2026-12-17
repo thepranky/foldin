@@ -166,7 +166,7 @@ def _paragraph(block, ids, links, extra=""):
 
 def _table(block, ids, links):
     rows = "".join(
-        "<w:tr>" + "".join(f'<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>{_paragraph(P(cell), ids, links)}</w:tc>'
+        "<w:tr>" + "".join(f'<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>{_paragraph(cell if isinstance(cell, P) else P(cell), ids, links)}</w:tc>'
                            for cell in row) + "</w:tr>"
         for row in block.rows)
     return f'<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr>{rows}</w:tbl>'

@@ -230,7 +230,7 @@ class _Paragraph:
                 self._split_run(run, event.node, len(event.text))
                 second = run.getnext()
                 second.remove(next(c for c in second if c.tag == W + "t"))  # the words stay in the first, so this one is empty
-                return
+                return self.split_at(x)  # words after it may start here too, in the same run
             if start == x:
                 before = [c for c in run[:list(run).index(event.node)] if c.tag != W + "rPr"]
                 if before:
@@ -324,12 +324,16 @@ class _Paragraph:
             link.addnext(second)
         return link
 
-    def place_after_offset(self, x, elements, *, outside_link=False, past_note=False):
-        """Put ``elements`` at offset ``x``: after the run that ends there, or before the first run."""
+    def place_after_offset(self, x, elements, *, outside_link=False, past_note=False, in_revision=False):
+        """Put ``elements`` at offset ``x``: after the run that ends there, or before the first run.
+
+        Only markers, such as where a comment starts and ends, may go ``in_revision``: inside the words
+        somebody inserted or deleted, rather than after all of them.
+        """
         self.split_at(x)
         anchor = self.run_ending_at(x) if x else None
         if anchor is not None:
-            anchor = self.out_of_field(_climb(anchor))
+            anchor = self.out_of_field(anchor if in_revision else _climb(anchor))
             if outside_link:
                 anchor = self.out_of_link(anchor)
             following = anchor.getnext()
@@ -352,6 +356,11 @@ def _remember_inserters(element):
         if mark.get(W + "author"):
             for run in mark.iter(W + "r"):
                 run.set(BY, mark.get(W + "author"))
+
+
+def _nearness(para_key, start, item):
+    """How far a comment is from where a reply is: another clause is furthest."""
+    return para_key != item.para_key, abs((start or 0) - item.start)
 
 
 class _Writer:
@@ -1243,10 +1252,10 @@ class _Writer:
 
     # Comments ---------------------------------------------------------
 
-    def _existing_para_id(self, parent_key, para_key):
-        """The comment a reply belongs to. Two clauses may hold the same comment, so the one on the reply's own clause comes first."""
+    def _existing_para_id(self, parent_key, item):
+        """The comment a reply belongs to. Two places may hold the same comment, so the one where the reply is comes first."""
         same = [c for c in self.view.comments if (c.author, normalize(c.text)[0]) == parent_key]
-        return next((c.para_id for c in sorted(same, key=lambda c: c.para_key != para_key)), None)
+        return next((c.para_id for c in sorted(same, key=lambda c: _nearness(c.para_key, c.start, item))), None)
 
     def add_comments(self, point_ops):
         self.written = {}  # (author, words) -> [(clause, paraId)] of the comments this merge adds
@@ -1257,11 +1266,11 @@ class _Writer:
             parent = None
             if item.ref.parent_id is not None:
                 # Its comment may have come in another copy, written here a moment ago, or be in the file already.
-                written = sorted(self.written.get(item.parent_key, []), key=lambda row: row[0] != item.para_key)
+                written = sorted(self.written.get(item.parent_key, []), key=lambda row: _nearness(row[0], row[1], item))
                 parent = self.new_comment_ids.get((item.input, item.ref.parent_id), (None, None))[1] \
-                    or (written[0][1] if written else None) or self._existing_para_id(item.parent_key, item.para_key)
+                    or (written[0][2] if written else None) or self._existing_para_id(item.parent_key, item)
             comment_id, para_id = self._add_comment(element, parent_para_id=parent)
-            self.written.setdefault((item.ref.author, normalize(item.ref.text)[0]), []).append((item.para_key, para_id))
+            self.written.setdefault((item.ref.author, normalize(item.ref.text)[0]), []).append((item.para_key, item.start, para_id))
             self.new_comment_ids[(item.input, item.ref.id)] = (comment_id, para_id)
             start, end, reference = self._markers(comment_id)
             if not item.para_key.startswith("body:"):
@@ -1289,10 +1298,10 @@ class _Writer:
                 paragraph.place_after_offset(item.start + moved, [start, end, reference])
                 continue
             at = min(found, key=lambda k: abs(k - item.start - moved))
-            paragraph.split_at(at + len(item.new_words))
-            paragraph.place_after_offset(at + len(item.new_words), [end, reference])
-            paragraph.split_at(at)
-            paragraph.place_after_offset(at, [start])
+            # The comment may be on some of the new words only: its ends go among them, and its mark after them all.
+            paragraph.place_after_offset(at + len(item.new_words), [reference])
+            paragraph.place_after_offset(at + len(item.new_words), [end], in_revision=True)
+            paragraph.place_after_offset(at, [start], in_revision=True)
 
     def add_unplaced(self):
         for item in self.plan.unplaced:

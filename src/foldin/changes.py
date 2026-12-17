@@ -704,6 +704,8 @@ class Pairing:
     nc: str
     ic: list
     opcodes: list
+    # Clauses that read the same lie around one only one side has, so this may be another one of them.
+    doubtful: bool = False
 
     def base_position(self, copy_position, *, end=False):
         """Map a raw copy offset to a raw base offset; offsets inside changed text snap to the change's edge."""
@@ -777,7 +779,7 @@ def _best_pairs(old, new, last=(), never=()):
     return out
 
 
-def _slid(opcodes, a, b):
+def _slid(opcodes, a, b, doubtful=None):
     """Paragraphs only one side has, moved along the same lines on either side of them so that they start where the
     other side has nothing like them: an appendix taken out goes from its own heading, not from the last fee line of
     the appendix before it, which reads the same."""
@@ -788,8 +790,6 @@ def _slid(opcodes, a, b):
         if tag not in {"delete", "insert"} or ops[k - 1][0] != "equal" or ops[k + 1][0] != "equal":
             continue
         side, lo, hi, other = (a, i1, i2, others[0]) if tag == "delete" else (b, j1, j2, others[1])
-        if side[lo] not in other:
-            continue
         before = ops[k - 1][2] - ops[k - 1][1]  # how far it can go back, and forward, along equal lines
         after = ops[k + 1][2] - ops[k + 1][1]
         shifts = []
@@ -801,6 +801,15 @@ def _slid(opcodes, a, b):
         while shift < after and side[lo + shift] == side[hi + shift]:
             shift += 1
             shifts.append(shift)
+        if shifts and doubtful is not None:
+            # Lines that read the same on either side of it: which of them face each other is anybody's guess.
+            low, high = min(0, *shifts), max(0, *shifts)
+            at = j1 if tag == "delete" else i1  # where it is, on the other side
+            mine, theirs = (doubtful[0], doubtful[1]) if tag == "delete" else (doubtful[1], doubtful[0])
+            mine.update(range(lo + low, hi + high))
+            theirs.update(range(at + low, at + high))
+        if side[lo] not in other:
+            continue
         good = sorted((abs(n), n) for n in shifts if side[lo + n] not in other)
         if not good:
             continue
@@ -814,7 +823,7 @@ def _slid(opcodes, a, b):
     return [tuple(op) for op in ops if op[1] != op[2] or op[3] != op[4]]
 
 
-def align(base_paras, copy_paras):
+def align(base_paras, copy_paras, doubtful=None):
     """Yield ("pair", b, c) / ("delete", b, None) / ("insert", after_base_or_None, c) in document order."""
     nb = [normalize(p.text)[0] for p in base_paras]
     nc = [normalize(p.text)[0] for p in copy_paras]
@@ -824,9 +833,12 @@ def align(base_paras, copy_paras):
     olds = [out(p, text) for p, text in zip(base_paras, nb)]
     # A moved clause still reads like the old one, but its old place is the one that was struck out.
     places = [f"\0{position}" if getattr(p, "moved_here", False) else out(p, text) for position, (p, text) in enumerate(zip(copy_paras, nc))]
-    for tag, i1, i2, j1, j2 in _slid(SequenceMatcher(None, olds, places, autojunk=False).get_opcodes(), olds, places):
+    unsure = (set(), set())
+    for tag, i1, i2, j1, j2 in _slid(SequenceMatcher(None, olds, places, autojunk=False).get_opcodes(), olds, places, unsure):
         if tag == "equal":
             for offset in range(i2 - i1):
+                if doubtful is not None and (i1 + offset in unsure[0] or j1 + offset in unsure[1]):
+                    doubtful.add(id(copy_paras[j1 + offset]))
                 yield "pair", base_paras[i1 + offset], copy_paras[j1 + offset]
             previous = base_paras[i2 - 1]
             continue
@@ -1040,17 +1052,18 @@ def _within_word(old_text, copy, start, end, cs, ce, spans):
     def untracked(a, b):
         return all(copy.inserted_by[k] is None for k in range(a, b))
 
-    if not spans and len(new) > len(old):
-        if new.startswith(old) and untracked(cs, cs + len(old)) and not untracked(cs + len(old), ce):
-            return end, end, cs + len(old), ce
-        if new.endswith(old) and untracked(ce - len(old), ce) and not untracked(cs, ce - len(old)):
-            return start, start, cs, ce - len(old)
-    if spans and len(old) > len(new) and untracked(cs, ce):
-        struck = "".join(s.text for s in spans)
-        if old == new + struck:
-            return start + len(new), end, ce, ce
-        if old == struck + new:
-            return start, end - len(new), cs, cs
+    shorter = min(len(old), len(new))
+    head = next((k for k in range(shorter) if old[k] != new[k]), shorter)
+    tail = next((k for k in range(shorter - head) if old[-1 - k] != new[-1 - k]), shorter - head)
+    if not spans and len(new) > len(old) and head + tail == len(old):
+        # Characters put in, at the start, the end or between: all of them tracked, the rest not.
+        at = cs + head
+        if untracked(cs, at) and untracked(ce - tail, ce) and all(copy.inserted_by[k] is not None for k in range(at, ce - tail)):
+            return start + head, start + head, at, ce - tail
+    if spans and len(old) > len(new) and head + tail == len(new) and untracked(cs, ce):
+        # Characters struck out with tracking, wherever they were in the word.
+        if old[head:len(old) - tail] == "".join(s.text for s in spans):
+            return start + head, end - tail, cs + head, cs + head
     return start, end, cs, ce
 
 
@@ -1315,8 +1328,6 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
                     report(story, after, "Numbering change", para.text)
             elif para.list_number == "0":
                 lists["0"] = "0"  # the style's number is switched off here
-            if para.style and not base_package.has_style(para.style):
-                report(story, after, "Formatting change", para.text)
         source = deepcopy(element)
         for properties in [n for n in source.iter(W + "pPr") if n.find(f"{W}numPr/{W}numId") is not None]:
             number = properties.find(f"{W}numPr/{W}numId")

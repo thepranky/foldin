@@ -14,6 +14,7 @@ Nothing here talks to a model provider.
 from __future__ import annotations
 
 import io
+import posixpath
 import re
 import zipfile
 import zlib
@@ -494,7 +495,7 @@ def _slots(archive, stories):
     for section, properties in enumerate(stories["body"].root.iter(W + "sectPr")):
         for reference in properties.iter(W + "headerReference", W + "footerReference"):
             target = targets.get(reference.get(R + "id"), "")
-            part = target.lstrip("/") if target.startswith("/") else "word/" + target
+            part = posixpath.normpath(target.lstrip("/") if target.startswith("/") else "word/" + target)
             parts.setdefault(part, []).append((section, etree.QName(reference).localname, reference.get(W + "type", "default")))
     for name, story in stories.items():
         if name.startswith(("header:", "footer:")):
