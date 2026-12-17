@@ -110,6 +110,8 @@ The same people wrote Foldin and the benchmark, and the agreements are generated
 - A comment moved to other words stays where it was, and the move is reported: Word can't track a comment's move.
 - If two earlier versions have the same words and differ only in links or formatting, Foldin asks which one a copy was made from.
 - A new clause placed first in the second of two adjacent content controls goes to the end of the first.
+- Foldin compares what each version reads. If one person deletes words with Track Changes and another types the same words back, the text reads as unchanged, so rejecting one of them may not restore what they had.
+- If a copy and the current version added the same clauses in a different order, the current order stays, and the difference is reported.
 
 Read the merged document before you rely on it.
 

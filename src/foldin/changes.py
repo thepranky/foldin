@@ -108,8 +108,8 @@ class NoteInsert:
     note: Note
     author: str
     date: str | None
-    # Another note's number comes right before it, at the same place, in the copy.
-    past_note: bool = False
+    # How many other notes' numbers come right before it, at the same place, in the copy.
+    past_notes: int = 0
 
 
 @dataclass(frozen=True)
@@ -490,6 +490,22 @@ def note_layout(raw):
     return _shape(root, words)
 
 
+def note_look(raw):
+    """How a footnote or endnote's words look, run by run: struck-out words are not the same note as plain ones."""
+    out = []
+    for r in etree.fromstring(raw).iter(W + "r"):
+        text = "".join(t.text or "" for t in r.iter(W + "t"))
+        props = r.find(W + "rPr")
+        look = tuple(sorted((etree.QName(c).localname, c.get(W + "val", "")) for c in props if c.tag != W + "rStyle")) if props is not None else ()
+        if not text:
+            continue
+        if out and out[-1][1] == look:
+            out[-1] = (out[-1][0] + text, look)
+        else:
+            out.append((text, look))
+    return tuple(out)
+
+
 def _inside(node, tags):
     """The paragraphs and tables (or ``tags``) that belong to ``node`` itself, not to a cell or table within it."""
     for found in node.iter(*tags):
@@ -538,8 +554,8 @@ LINE_UP = 10_000  # sentences on one side times the other, beyond which the plai
 
 
 def _line_up(a, b):
-    """Opcodes between two lists of sentences: as many the same as can be, and of those ways, the one that leaves
-    the most alike sentences facing each other, so that February's fee faces February's and not January's."""
+    """Opcodes between two lists of sentences, lined up so that the sentences facing each other are as alike as can be:
+    February's fee faces February's, not January's, and its "Pay 200." stays with it even where January now says the same."""
     lo = 0
     while lo < min(len(a), len(b)) and a[lo] == b[lo]:
         lo += 1
@@ -550,15 +566,17 @@ def _line_up(a, b):
     n, m = len(middle_a), len(middle_b)
     if n * m > LINE_UP:
         return _token_matcher(a, b).get_opcodes()
-    words_a = [Counter(x.split()) for x in middle_a]
-    words_b = [Counter(y.split()) for y in middle_b]
+    words_a = [frozenset(x.split()) for x in middle_a]
+    words_b = [frozenset(y.split()) for y in middle_b]
+    likeness = {}
 
     def alike(i, j):
-        shared = sum((words_a[i] & words_b[j]).values())
-        total = sum(words_a[i].values()) + sum(words_b[j].values())
-        return 0.99 * 2 * shared / total if total else 0.0
+        if (i, j) not in likeness:
+            total = len(words_a[i]) + len(words_b[j])
+            likeness[i, j] = 0.99 * 2 * len(words_a[i] & words_b[j]) / total if total else 0.0
+        return likeness[i, j]
 
-    same = min(n, m) + 1  # worth more than any number of merely alike pairs
+    same = 1.0  # a sentence the same on both sides; alike ones count by how much they share
     best = [[0.0] * (m + 1) for _ in range(n + 1)]
     for i in range(n - 1, -1, -1):
         for j in range(m - 1, -1, -1):
@@ -877,6 +895,11 @@ def _pair_edits(index, pairing, author, before, after):
         start, end = to_raw(pairing.ib, len(base.text), a1), to_raw(pairing.ib, len(base.text), a2)
         cs, ce = to_raw(pairing.ic, len(copy.text), b1), to_raw(pairing.ic, len(copy.text), b2)
         spans = [s for s in copy.deleted if cs <= s.offset <= ce] or _whole(_struck_beside(copy, cs, ce), start, end)
+        if not spans and cs == ce and (near := _struck_beside(copy, cs, ce)):
+            # Struck out across a run of spaces, which the comparison reads as one: as long as they fit exactly there.
+            moved = _where_struck(base.text, copy.text, start, end, cs, ce, near)
+            if base.text[moved[0]:moved[1]] == "".join(s.text for s in near):
+                spans = near
         start, end, cs, ce = _where_struck(base.text, copy.text, start, end, cs, ce, spans)
         # A retyped phrase keeps some of its words, so the deletion may sit a few words away from the word that differs.
         # Text next to the gap that someone inserted with tracking shows who made the change.
@@ -943,7 +966,16 @@ def _where_struck(old, new, start, end, cs, ce, spans):
     The same words a few places along leave the same text; new words can take in the spaces on either side.
     """
     joined = "".join(s.text for s in spans)
-    if len({s.author for s in spans}) < 2 or old[start:end] == joined:
+    if not spans or old[start:end] == joined:
+        return start, end, cs, ce
+    if cs == ce and len({s.offset for s in spans}) == 1:
+        # Where the copy says they were: the comparison may take a space more or less where spaces were run together.
+        there, size = spans[0].offset, len(joined)
+        for at in sorted(range(max(0, start - SHIFT), min(len(old) - size, start + SHIFT) + 1), key=lambda a: abs(a - start)):
+            before, after = min(SHIFT, at, there), min(SHIFT, len(old) - at - size, len(new) - there)
+            if old[at:at + size] == joined and old[at - before:at] == new[there - before:there] and old[at + size:at + size + after] == new[there:there + after]:
+                return at, at + size, there, there
+    if len({s.author for s in spans}) < 2:
         return start, end, cs, ce
     if cs == ce:
         left = old[:start] + old[end:]
@@ -1401,7 +1433,7 @@ def _note_changes(input, base, copy, package, pairings, holders, removed, new, e
             pairing = pairings[para.key]
             earlier = para.notes[:next(n for n, r in enumerate(para.notes) if r is ref)]
             others.append(NoteInsert(input, pairing.base.story, pairing.base.key, pairing.base_position(ref.offset, end=True), note, ref.author or author, None,
-                                     past_note=any(r.offset == ref.offset for r in earlier)))
+                                     past_notes=sum(r.offset == ref.offset for r in earlier)))
     edits[:] = [replace(e, notes=tuple((at, inside[found]) for at, found in e.notes if found in inside)) if isinstance(e, Edit) and e.notes else e for e in edits]
 
 
@@ -1437,8 +1469,9 @@ def _same_anchor(old, new, pairing):
         return True
     # The same words, in a clause rewritten around them, as long as they are there only once: "30" may be a fee or a limit.
     was, now = text[old.start:old.end], pairing.copy.text[new.start:new.end]
-    return (bool(was.strip()) and normalize(was)[0] == normalize(now)[0]
-            and text.count(was) == 1 and pairing.copy.text.count(now) == 1)
+    words = normalize(was)[0]
+    return (bool(was.strip()) and words == normalize(now)[0]
+            and normalize(text)[0].count(words) == 1 and normalize(pairing.copy.text)[0].count(words) == 1)
 
 
 def _stayed(old, new, base_paras, copy_paras, pairings):

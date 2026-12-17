@@ -1,6 +1,8 @@
 """Cases a final review found: amounts, order, authors and notes that came out wrong in a clean merge."""
+import io
 import re
 import unittest
+from zipfile import ZipFile
 
 from foldin.reading import W, read_docx
 from tests.fixtures import C, Comment, Del, Ins, P, T, docx
@@ -162,3 +164,100 @@ class Details(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def endnotes(data):
+    out = io.BytesIO()
+    with ZipFile(io.BytesIO(data)) as source, ZipFile(out, "w") as target:
+        for part in source.namelist():
+            raw = source.read(part).replace(b"footnote", b"endnote").replace(b"Footnote", b"Endnote")
+            target.writestr(part.replace("footnote", "endnote"), raw)
+    return out.getvalue()
+
+
+def visible_endnotes(result):
+    notes = {n.get(W + "id"): words(n) for n in settle(xml(result.docx, "word/endnotes.xml"), True).iter(W + "endnote")}
+    return [notes[ref.get(W + "id")] for ref in settle(xml(result.docx), True).iter(W + "endnoteReference")]
+
+
+def refs(sequence):
+    return endnotes(docx(H, footnotes=[{"A": "Fee 30", "B": "Cap 50", "C": "Tax 70"}[x] for x in sequence]))
+
+
+def months(fees, caps, edit=None):
+    return paragraph(" ".join(
+        f"{month} fee is GBP {fee}. Cap GBP {cap}. Refund within {60 if month == edit else 30} days. Pay {fee}."
+        for month, fee, cap in zip(("January", "February", "March"), fees, caps)) + " End.")
+
+
+def terms(*parts):
+    return paragraph("We allow ", *parts, " from receipt.")
+
+
+class Variants(unittest.TestCase):
+    def test_a_month_keeps_its_change_when_its_neighbour_now_reads_alike(self):
+        old, now = [100, 200, 100], [200, 100, 200]
+        result = merge(months(old, old), months(old, old, "March"), current=months(now, [100] * 3))
+        self.assertEqual(re.findall(r"Refund within (\d+)", accepted(result)[0]), ["30", "30", "60"])
+
+    def test_deletions_after_two_spaces_keep_the_spaces_and_their_authors(self):
+        start, end = "We must  ", "inspect the goods before they leave the warehouse."
+        copy = paragraph(start, Del("carefully ", "Bob"), Del("review and ", "Cyd"), end)
+        result = merge(paragraph(start + "carefully review and " + end), copy)
+        self.assertEqual(accepted(result), reject(copy, "Nobody"))
+        for who in ("Bob", "Cyd"):
+            with self.subTest(who):
+                self.assertEqual(reject(result.docx, who), reject(copy, who))
+
+    def test_words_typed_over_a_colleagues_deletion_are_one_wording_in_a_clash(self):
+        for current in ("45 days", "90 weeks"):
+            with self.subTest(current):
+                result = merge(terms("30 days"), terms(Del("30 days", "Bob"), Ins("60 days", "Cyd")), current=terms(current))
+                self.assertEqual(accepted(result), ["We allow 60 days from receipt."])
+
+    def test_words_typed_over_a_colleagues_deletion_that_the_current_version_has_are_settled(self):
+        result = merge(terms("30 days"), terms(Del("30 days", "Bob"), Ins("60 days", "Cyd")), current=terms("60 days"))
+        self.assertEqual(result.report["collisions"], [])
+        self.assertEqual(accepted(result), ["We allow 60 days from receipt."])
+
+    def test_first_lines_and_rows_in_the_other_order_from_the_current_version_are_reported(self):
+        for build, sign, pay in [(first_in_cell, "Sign", "Pay"), (first_row, ["Sign", "1"], ["Pay", "2"])]:
+            with self.subTest(build.__name__):
+                result = merge(build(), build(sign, pay), current=build(pay, sign))
+                self.assertEqual([u["reason"] for u in result.report["unplaced"]], ["Order change by Anne"])
+
+    def test_new_endnotes_between_others_keep_their_order(self):
+        for old, now in [("A", None), ("AC", None), ("", "C")]:
+            with self.subTest(old=old, now=now):
+                result = merge(refs(old), refs("ABC"), current=refs(now) if now else None)
+                self.assertEqual(visible_endnotes(result), ["Fee 30", "Cap 50", "Tax 70"])
+
+    def test_striking_out_a_note_of_a_clause_another_copy_deletes_is_reported(self):
+        def clause(fee):
+            return endnotes(docx(H, CLOSE, footnotes=[fee]))
+
+        result = merge(clause("Fee 30"), docx(CLOSE), clause(run("Fee 30", "<w:strike/>")))
+        self.assertTrue(result.report["unplaced"])
+
+    def test_a_struck_note_is_not_the_same_as_a_plain_one(self):
+        result = merge(BASE, docx(H, footnotes=[run("Fee 30", "<w:strike/>")]), current=docx(H, CLOSE, footnotes=["Fee 30"]))
+        self.assertTrue(list(settle(xml(result.docx, F), True).iter(W + "strike")) or flagged(result))
+
+    def test_a_comment_moved_between_words_that_differ_only_in_spacing_is_reported(self):
+        comments = [Comment(1, "Zed", "Check period.")]
+        base = docx(P("Pay ", C(1, "30 days"), ", refund 30  days."), comments=comments)
+        copy = docx(P("Pay 30 days, refund ", C(1, "30  days"), "."), comments=comments)
+        result = merge(base, copy)
+        self.assertTrue(read_docx(result.docx).comments[0].start == read_docx(copy).comments[0].start or result.report["unplaced"])
+
+    def test_formatting_for_both_scripts_keeps_everything_either_copy_set(self):
+        def formatted(tags):
+            props = "".join(f'<w:{tag} w:val="34"/>' if tag.startswith("sz") else f"<w:{tag}/>" for tag in tags)
+            return paragraph(run("Fee رسوم", props))
+
+        for first, second in [(("b", "i", "bCs"), ("b", "i", "iCs")), (("b", "i", "iCs"), ("b", "i", "bCs")),
+                              (("b", "i", "sz", "bCs"), ("b", "i", "sz", "iCs", "szCs"))]:
+            with self.subTest(first=first):
+                root = settle(xml(merge(formatted(()), formatted(first), formatted(second)).docx), True)
+                kept = {tag for tag in set(first + second) if root.find(".//" + W + tag) is not None}
+                self.assertEqual(kept, set(first + second))

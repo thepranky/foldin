@@ -465,9 +465,10 @@ def plan(current, changesets, inputs) -> MergePlan:
                 inputs[changes.input].duplicates += 1
                 shared.setdefault(identity, set()).add(changes.input)
                 first = kept[identity]
-                if isinstance(item, Format) and len(item.settings) > len(first.settings):
-                    # Word may write bold for both scripts or for one: keep the one that says more, whoever came first.
-                    others[next(n for n, o in enumerate(others) if o is first)] = kept[identity] = replace(first, settings=item.settings)
+                more = tuple(x for x in item.settings if x.name not in {y.name for y in first.settings}) if isinstance(item, Format) else ()
+                if more:
+                    # Word may write bold for both scripts or for one: keep all that either says, whoever came first.
+                    others[next(n for n, o in enumerate(others) if o is first)] = kept[identity] = replace(first, settings=first.settings + more)
                 twins.setdefault(identity, []).append(item)
                 continue
             seen[identity], kept[identity] = changes.input, item
@@ -571,12 +572,13 @@ def plan(current, changesets, inputs) -> MergePlan:
     takers = {}
     for e in dropped:
         takers.setdefault(e.para_key, set()).update({e.input, *shared.get(_identity(e), ())})
-    for e in [e for e in placed if isinstance(e, (Edit, ParaInsert)) and not getattr(e, "relink", False)]:
+    for e in [e for e in placed if isinstance(e, (Edit, ParaInsert, Format, Layout)) and not getattr(e, "relink", False)]:
         whose = takers.get(holder.get(e.story))
         if whose and e.input not in whose:
             placed.remove(e)
             key = getattr(e, "para_key", None) or e.after_key
-            wording = e.text if isinstance(e, ParaInsert) else apply_edits(paras[key].text, [e]) if key in paras else e.text
+            wording = (e.wording if isinstance(e, (Format, Layout)) else e.text if isinstance(e, ParaInsert)
+                       else apply_edits(paras[key].text, [e]) if key in paras else e.text)
             kind = e.story.split(":")[0]
             unplaced.append(Unplaced(e.input, e.author, e.story, key, wording, f"Change to a {kind} by {e.author}",
                                      f"the clause with this {kind} was deleted"))

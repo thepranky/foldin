@@ -326,8 +326,9 @@ class _Paragraph:
             if outside_link:
                 anchor = self.out_of_link(anchor)
             following = anchor.getnext()
-            while past_note and following is not None and next(following.iter(*NOTES), None) is not None:
-                anchor, following = following, following.getnext()
+            skip = past_note if not isinstance(past_note, bool) else len(self.p) if past_note else 0  # how many notes to go past
+            while skip and following is not None and next(following.iter(*NOTES), None) is not None:
+                anchor, following, skip = following, following.getnext(), skip - 1
             for element in reversed(elements):
                 anchor.addnext(element)
             return
@@ -795,7 +796,7 @@ class _Writer:
         run, mark = self._note_run(item.note)
         wrapper = self._revision("ins", item.author, item.date)
         wrapper.append(run)
-        _Paragraph(self.elements[item.para_key]).place_after_offset(item.offset, [wrapper], outside_link=True, past_note=item.past_note)
+        _Paragraph(self.elements[item.para_key]).place_after_offset(item.offset, [wrapper], outside_link=True, past_note=item.past_notes)
         self.add_note(item.note, item.author, mark)
 
     def _mark_paragraph(self, element, tag, author):
