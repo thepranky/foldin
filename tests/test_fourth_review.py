@@ -64,6 +64,33 @@ class Notes(unittest.TestCase):
         self.assertEqual(len(list(settle(xml(result.docx), False).iter(W + "footnoteReference"))), 1)
 
 
+    def test_deleting_a_clause_whose_notes_changed_in_any_way_is_a_clash(self):
+        def clause(*notes):
+            return docx(H, P("Closing."), footnotes=notes)
+
+        old = "Buyer shall pay all charges within thirty days of delivery."
+        new = "Refunds require written approval from two independent directors before release."
+        for label, base, now in [("rewrite", clause(old), clause(new)), ("add first", clause(), clause("Liability limited to GBP 500.")),
+                                 ("add second", clause("Pay 30 days"), clause("Pay 30 days", "Liability limited to GBP 500.")),
+                                 ("bold", clause("Pay 30 days"), clause(B("Pay 30 days")))]:
+            with self.subTest(label):
+                result = merge(base, docx(P("Closing.")), current=now)
+                self.assertEqual([r[0] for r in rows(result)], ["collisions"])
+
+    def test_deleting_a_clause_with_unchanged_notes_goes_through(self):
+        result = merge(docx(H, P("Closing."), footnotes=["Pay 30 days"]), docx(P("Closing.")), current=docx(H, P("Closing."), footnotes=["Pay 30 days"]))
+        self.assertEqual(rows(result), [("clean", 1, 0)])
+
+    def test_deleting_a_note_that_was_rewritten_or_bolded_since_is_reported(self):
+        old = "Buyer shall pay all charges within thirty days of delivery."
+        new = "Refunds require written approval from two independent directors before release."
+        for label, before, now in [("rewrite", old, new), ("bold", "Pay 30 days", B("Pay 30 days"))]:
+            with self.subTest(label):
+                result = merge(docx(H, footnotes=[before]), BASE, current=docx(H, footnotes=[now]))
+                self.assertTrue(shown(result))
+                self.assertEqual(len(list(settle(xml(result.docx), True).iter(W + "footnoteReference"))), 1)
+
+
 class Inputs(unittest.TestCase):
     def test_inputs_may_be_an_iterator(self):
         result = merge(BASE, docx(H, P("Extra clause")), iterator=True)

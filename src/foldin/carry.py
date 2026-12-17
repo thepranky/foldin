@@ -304,9 +304,11 @@ def _carry_layout(out, item, pairing, base, current):
 
 def _carry_others(out, changes, pairings, names, base, current):
     for item in changes.others:
-        if isinstance(item, NoteDelete) and item.note_story not in names:
-            continue  # the current version has already lost the note
         pairing = pairings.get(item.para_key)
+        if isinstance(item, NoteDelete) and item.note_story not in names:
+            # Gone from the current version too, unless it is there rewritten: as many notes as before in the clause.
+            if pairing is None or len(pairing.base.notes) < len(_old_para(base, item.para_key).notes):
+                continue
         if pairing is None:
             out.unplaced.append(replace(unplaced_change(item), story=names.get(item.story, item.story), para_key=None))
         elif isinstance(item, Format):
@@ -315,15 +317,40 @@ def _carry_others(out, changes, pairings, names, base, current):
             _carry_layout(out, item, pairing, base, current)
         elif isinstance(item, NoteInsert):
             out.others.append(replace(item, story=pairing.base.story, para_key=pairing.base.key, offset=pairing.base_position(item.offset, end=True)))
-        elif _note_words(base, item.note_story) != _note_words(current, names[item.note_story]):
+        elif _note_changed(base, current, item.para_key, pairing.base, item.note_story):
             out.unplaced.append(replace(unplaced_change(item), story=pairing.base.story, para_key=pairing.base.key,
                                         detail="the current version has changed this note since"))
         else:
-            out.others.append(replace(item, story=pairing.base.story, para_key=pairing.base.key, note_story=names[item.note_story]))
+            out.others.append(replace(item, story=pairing.base.story, para_key=pairing.base.key, note_story=names.get(item.note_story) or _same_note(base, item, pairing.base)))
 
 
-def _note_words(view, story):
-    return [normalize(p.text)[0] for p in view.stories[story].paras] if story in view.stories else None
+def _notes_of(view, para):
+    """Each footnote or endnote of ``para``, as its words and formatting, so that any change to one shows."""
+    out = []
+    for ref in para.notes:
+        story = view.stories.get(f"{ref.kind}:{ref.id}")
+        out.append(tuple((normalize(p.text)[0], tuple(map(tuple, p.formats))) for p in story.paras) if story else None)
+    return out
+
+
+def _same_note(base, item, now):
+    """The current paragraph's note in the place of the one ``item`` takes out."""
+    at = next(n for n, ref in enumerate(_old_para(base, item.para_key).notes) if f"{ref.kind}:{ref.id}" == item.note_story)
+    return f"{now.notes[at].kind}:{now.notes[at].id}"
+
+
+def _old_para(base, key):
+    return next(p for p in base.stories[key.rpartition(":")[0]].paras if p.key == key)
+
+
+def _note_changed(base, current, key, now, note_story=None):
+    """Has the current version changed the notes of the paragraph ``key`` (all of them, or the one in ``note_story``) since?"""
+    old = _old_para(base, key)
+    before, after = _notes_of(base, old), _notes_of(current, now)
+    if note_story is None or len(before) != len(after):
+        return before != after
+    at = next((n for n, ref in enumerate(old.notes) if f"{ref.kind}:{ref.id}" == note_story), None)
+    return at is None or before[at] != after[at]
 
 
 def _rival_clauses(out, fresh, added, base_paras, current):
@@ -465,9 +492,8 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         regions = _regions(pairing)
         if isinstance(item, ParaDelete):
             placed = replace(item, para_key=now.key, row=(before.get(item.row) or now.key) if item.row else None)
-            notes = [f"{n.kind}:{n.id}" for n in base_paras[item.para_key].notes]
             # A footnote of the clause has changed since: taking the clause out would take that change with it.
-            if regions or any(_note_words(base, n) != _note_words(current, names.get(n)) for n in notes if n in names):
+            if regions or _note_changed(base, current, item.para_key, now):
                 out.collisions.append(Collision(item.story, now.key, 0, len(now.text), [replace(placed, was=pairing.copy.text)], True))
             else:
                 out.edits.append(placed)
