@@ -125,7 +125,7 @@ def _tell_apart(changesets):
             used.add((same, nth))
             above[gap] = (*same, nth)
             reached[gap] = max(last, rank)
-            changes.edits[position] = replace(item, nth=nth)
+            changes.edits[position] = replace(item, nth=nth, place=rank)
 
 
 def _moved_to(changes, para):
@@ -572,7 +572,7 @@ def plan(current, changesets, inputs) -> MergePlan:
 
     def place_key(item):
         if isinstance(item, ParaInsert):
-            return (order.get(item.story, 99), para_index(item.after_key) + 0.5, 0, item.input)
+            return (order.get(item.story, 99), para_index(item.after_key) + 0.5, item.place, item.input)
         start = getattr(item, "start", getattr(item, "offset", 0))
         return (order.get(item.story, 99), para_index(item.para_key), start, item.input)
 

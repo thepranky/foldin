@@ -1,0 +1,163 @@
+"""Cases a final review found: amounts, order, authors and notes that came out wrong in a clean merge."""
+import re
+import unittest
+
+from foldin.reading import W, read_docx
+from tests.fixtures import C, Comment, Del, Ins, P, T, docx
+from tests.test_carry import run, settle, words
+from tests.test_fifth_review import accepted, first_in_cell, first_row, grid, put, reject
+from tests.test_fourth_review import BASE, D, F, H, merge, xml
+
+
+def paragraph(*parts):
+    return docx(P(*parts))
+
+
+def schedule(special, refund=None):
+    return paragraph(" ".join(
+        f"{month} fee is GBP {200 if month == special else 100}. "
+        f"Refund within {60 if month == refund else 30} days. Cap GBP {210 if month == special else 110}."
+        for month in ("January", "February", "March")))
+
+
+def cell(column, *lines):
+    data = docx(H, T([["Net", "Gross"]]))
+    root = xml(data)
+    target = list(root.iter(W + "tc"))[column]
+    for i, line in enumerate(lines):
+        target.insert(1 + i if column else len(target), next(xml(paragraph(line)).iter(W + "p")))
+    return put(data, D, root)
+
+
+def noted(side, *, on_new=False):
+    data = docx(H, P("Closing."), footnotes=["Pricing"])
+    root = xml(data, F)
+    list(root.iter(W + "footnote"))[-1].append(next(xml(grid(side)).iter(W + "tbl")))
+    if on_new:
+        body = xml(data)
+        list(body.iter(W + "p"))[-1].append(next(body.iter(W + "footnoteReference")).getparent())
+        data = put(data, D, body)
+    return put(data, F, root)
+
+
+def visible_notes(result):
+    notes = {n.get(W + "id"): words(n) for n in settle(xml(result.docx, F), True).iter(W + "footnote")}
+    return [notes[ref.get(W + "id")] for ref in settle(xml(result.docx), True).iter(W + "footnoteReference")]
+
+
+def deletions(result):
+    return [(m.get(W + "author"), words(m, deleted=True)) for m in xml(result.docx).iter(W + "del")]
+
+
+def flagged(result):
+    return len(result.report["collisions"]) + len(result.report["unplaced"])
+
+
+DEPOSIT = P("The buyer must deposit the price before release of goods.")
+RELEASE = P("The seller must then release the goods to the buyer.")
+CLOSE = P("Closing.")
+
+
+class Amounts(unittest.TestCase):
+    def test_a_change_to_one_month_stays_in_that_month(self):
+        result = merge(schedule("February"), schedule("February", "February"), current=schedule("January"))
+        self.assertEqual(re.findall(r"Refund within (\d+)", accepted(result)[0]), ["30", "60", "30"])
+
+    def test_a_replaced_number_reads_as_the_copy_wrote_it_in_a_clash(self):
+        copy = paragraph("Payment within ", Del("30", "Bob"), Ins("60", "Cyd"), " days.")
+        result = merge(paragraph("Payment within 30 days."), copy, current=paragraph("Payment within 45 days."))
+        wordings = [w["text"] for c in result.report["collisions"] for w in c["wordings"]]
+        self.assertNotIn("3060", "".join(w or "" for w in wordings))
+        self.assertNotIn("3060", "".join(accepted(result)))
+
+
+class Cells(unittest.TestCase):
+    def test_a_line_added_in_one_cell_is_not_the_same_as_one_in_another(self):
+        result = merge(cell(0), cell(0, "Rate", "GBP 125"), current=cell(1, "Rate"))
+        grouped = [[words(p) for p in tc.iter(W + "p")] for tc in settle(xml(result.docx), True).iter(W + "tc")]
+        self.assertEqual(grouped, [["Net", "Rate", "GBP 125"], ["Rate", "Gross"]])
+
+
+class Order(unittest.TestCase):
+    def test_a_clause_added_before_one_both_added_keeps_its_place(self):
+        result = merge(BASE, docx(H, RELEASE), docx(H, DEPOSIT, RELEASE))
+        self.assertEqual(accepted(result)[1:], [DEPOSIT.parts[0], RELEASE.parts[0]])
+
+    def test_clauses_in_the_other_order_from_the_current_version_are_reported(self):
+        result = merge(BASE, docx(H, DEPOSIT, RELEASE), current=docx(H, RELEASE, DEPOSIT))
+        self.assertEqual(accepted(result)[1:], [RELEASE.parts[0], DEPOSIT.parts[0]])
+        self.assertEqual([u["reason"] for u in result.report["unplaced"]], ["Order change by Anne"])
+
+    def test_a_first_row_goes_before_one_the_current_version_already_added(self):
+        result = merge(first_row(), first_row(["Item", "Price"], ["A", "30"]), current=first_row(["A", "30"]))
+        self.assertEqual(accepted(result)[1:5], ["Item", "Price", "A", "30"])
+
+    def test_a_first_line_goes_before_one_the_current_version_already_added(self):
+        result = merge(first_in_cell(), first_in_cell("Check first", "Then pay"), current=first_in_cell("Then pay"))
+        self.assertEqual(accepted(result)[1:3], ["Check first", "Then pay"])
+
+
+class Authors(unittest.TestCase):
+    def test_deletions_between_double_spaces_keep_their_own_letters(self):
+        prefix, suffix = "We must  ", "inspect the goods before they leave the warehouse."
+        copy = paragraph(prefix, Del("carefully ", "Bob"), Del("review and  ", "Cyd"), suffix)
+        result = merge(paragraph(prefix + "carefully review and  " + suffix), copy)
+        for who in ("Bob", "Cyd"):
+            with self.subTest(who):
+                self.assertEqual(reject(result.docx, who), reject(copy, who))
+
+    def test_a_deletion_next_to_a_replacement_keeps_its_author(self):
+        copy = paragraph("We pay ", Del("all ", "Bob"), Del("disputed ", "Cyd"), Ins("only ", "Bob"), "fees.")
+        result = merge(paragraph("We pay all disputed fees."), copy)
+        for who in ("Bob", "Cyd"):
+            with self.subTest(who):
+                self.assertEqual(reject(result.docx, who), reject(copy, who))
+
+
+class Notes(unittest.TestCase):
+    def test_deleting_a_note_another_copy_changed_is_flagged(self):
+        result = merge(docx(H, CLOSE, footnotes=["Fee 30"]), docx(CLOSE), docx(H, CLOSE, footnotes=["Fee 60"]))
+        self.assertTrue(flagged(result) or visible_notes(result) == ["Fee 60"])
+
+    def test_deleting_a_note_the_current_version_reshaped_is_flagged(self):
+        result = merge(noted("After"), docx(CLOSE), current=noted("Before"))
+        self.assertTrue(flagged(result) or visible_notes(result))
+
+    def test_the_same_clause_with_notes_of_different_layout_keeps_both_or_reports(self):
+        result = merge(BASE, noted("After", on_new=True), noted("Before", on_new=True))
+        notes = xml(result.docx, F)
+        both = all(notes.find(".//" + W + "grid" + side) is not None for side in ("After", "Before"))
+        self.assertTrue(both or flagged(result))
+
+    def test_a_note_the_current_version_already_added_is_not_added_twice(self):
+        result = merge(BASE, docx(H, footnotes=["Fee 30"]), current=docx(H, CLOSE, footnotes=["Fee 30"]))
+        self.assertEqual(visible_notes(result), ["Fee 30"])
+
+    def test_a_note_added_after_another_at_the_same_place_follows_it(self):
+        result = merge(docx(H, footnotes=["Fee 30"]), docx(H, footnotes=["Fee 30", "Cap 50"]))
+        self.assertEqual(visible_notes(result), ["Fee 30", "Cap 50"])
+
+
+class Details(unittest.TestCase):
+    def test_a_comment_moved_to_the_same_words_elsewhere_is_reported(self):
+        comments = [Comment(1, "Zed", "Check this figure.")]
+        base = docx(P("Fee ", C(1, "30"), ", limit 30."), comments=comments)
+        copy = docx(P("Fee 30, limit ", C(1, "30"), "."), comments=comments)
+        result = merge(base, copy)
+        self.assertTrue(read_docx(result.docx).comments[0].start == read_docx(copy).comments[0].start
+                        or result.report["unplaced"])
+
+    def test_complex_script_bold_survives_whichever_copy_comes_first(self):
+        def fee(props):
+            return paragraph(run("Fee رسوم", props))
+
+        single, both = fee("<w:b/>"), fee("<w:b/><w:bCs/>")
+        for copies in [(single, both), (both, single)]:
+            with self.subTest(first=len(copies[0])):
+                result = merge(fee(""), *copies)
+                kept = len(list(settle(xml(result.docx), True).iter(W + "bCs")))
+                self.assertTrue(kept == 1 or flagged(result))
+
+
+if __name__ == "__main__":
+    unittest.main()

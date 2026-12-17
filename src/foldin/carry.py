@@ -127,13 +127,15 @@ def _parts(pairing, start, end, items):
     return tuple(out)
 
 
-def _carry_paragraph(out, pairing, rows, current):
+def _carry_paragraph(out, pairing, rows, current, others=()):
     """Place one person's edits to one paragraph on the current version.
 
     Edits to unchanged text move to their new offsets. Edits that touch text
     changed since, and any of the same person's edits between them, become one
     collision member whose wording is the old text with all of those edits
-    applied, so the person's version reads exactly as they wrote it.
+    applied, so the person's version reads exactly as they wrote it. Words
+    typed in place of what a colleague struck out in the same copy replace it
+    in that wording too: ``others`` are the colleagues' deletions.
     """
     now = pairing.base
     groups = []  # [old_start, old_end, current_start, current_end, [edits]]
@@ -185,12 +187,15 @@ def _carry_paragraph(out, pairing, rows, current):
                 group[4].append(item)
         grouped.update(id(item) for item in group[4])
         old_start, old_end, span_start, span_end, items = group
-        wording = apply_edits(pairing.copy.text[old_start:old_end], items, old_start)
+        replaced = [d for d in others if old_start <= d.start and d.end <= old_end
+                    and any(i.text and d.start <= i.start <= d.end for i in items)]
+        both = sorted(items + replaced, key=lambda e: (e.start, e.end))
+        wording = apply_edits(pairing.copy.text[old_start:old_end], both, old_start)
         first = sorted(items, key=lambda e: (e.start, e.end))[0]
         for item in items:
             out.unplaced.extend(lost_in_clash(replace(item, story=now.story, para_key=now.key)))
         member = replace(first, para_key=now.key, start=span_start, end=span_end, text=wording, settings=(),
-                         parts=_parts(pairing, old_start, old_end, items), **PLAIN)
+                         parts=_parts(pairing, old_start, old_end, both), **PLAIN)
         out.collisions.append(Collision(first.story, now.key, span_start, span_end, [member], True))
     for item, hit in rows:
         if id(item) in grouped:
@@ -233,10 +238,18 @@ def _already_there(item, rows, current, earlier):
             continue
         if kind != "para" and layout(element, paras, story) != item.cells:
             continue  # the same words in other cells
+        anchor = next((p for p in story.paras if p.key == item.after_key), None) if item.depth else None
+        if kind != "row" and anchor is not None and _cell(element, item.depth) is not _cell(anchor.element(story), item.depth):
+            continue  # the same words in the next cell along
         # Blank lines are all alike: only the very next one is the same one.
         if any(wanted) or paras[0].index == (para_index(earlier) + 1 if earlier else 0):
             return block
     return None
+
+
+def _cell(element, depth):
+    """The cell of a table ``depth`` tables deep that holds ``element``."""
+    return next((a for a in element.iterancestors(W + "tc") if len(list(a.iterancestors(W + "tbl"))) == depth), None)
 
 
 def _unlike(item, block, current):
@@ -478,7 +491,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
     out = ChangeSet(changes.input, [], [], [], list(changes.collisions), list(changes.unplaced),
                     changes.ignored)
     _carry_others(out, changes, pairings, names, base, current)
-    lost, by_para, reached, gone, fresh = {}, {}, {}, [], []
+    lost, by_para, reached, gone, fresh, waiting = {}, {}, {}, [], [], {}
     new_keys = {p.key for rows in added.values() for b in rows for p in _paras_of(b)}  # all the current version added, before any is matched
     for item in changes.edits:
         if isinstance(item, ParaInsert) and item.story not in names:
@@ -500,11 +513,24 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             item = replace(item, after_key=after if item.before else reached.get(gap, after))
             same = _already_there(item, added.get(gap, []) if leading is None else leading, current, gap[1] if item.before else item.after_key)
             if same is None:
+                if item.before:
+                    waiting.setdefault((item.story, item.after_key), []).append((len(out.edits), len(fresh)))
                 out.edits.append(item)
                 fresh.append((item, gap, leading))
                 continue
             added[gap].remove(same)
+            if item.before:
+                # What this person put before a clause the current version added too goes before that clause.
+                first = _paras_of(same)[0].key
+                for e, f in waiting.pop((item.story, item.after_key), []):
+                    out.edits[e] = replace(out.edits[e], after_key=first)
+                    fresh[f] = (out.edits[e], *fresh[f][1:])
             if not item.before:
+                if gap in reached and para_index(_paras_of(same)[0].key) < para_index(reached[gap]):
+                    # The current version added the same clauses in another order: say so rather than pick one.
+                    earlier = next(p for p in current.stories[item.story].paras if p.key == reached[gap])
+                    out.unplaced.append(Unplaced(changes.input, item.author, item.story, _paras_of(same)[0].key, item.text,
+                                                 f"Order change by {item.author}", f'after "{earlier.text[:60]}"'))
                 reached[gap] = max(item.after_key or "", _paras_of(same)[-1].key, key=para_index)
             out.duplicates += 1
             out.unplaced.extend(_unlike(item, same, current))
@@ -537,8 +563,10 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
     _carry_moved(out, gone, changes, base, base_paras, added, current)
     _rival_clauses(out, fresh, added, base_paras, pairings, current)
     _drop_returns(out, current_paras, current)
-    for pairing, rows in by_para.values():
-        _carry_paragraph(out, pairing, rows, current)
+    for (key, author), (pairing, rows) in by_para.items():
+        others = [item for (k, a), (_, more) in by_para.items() if k == key and a != author
+                  for item, _ in more if isinstance(item, Edit) and not item.text and item.start != item.end]
+        _carry_paragraph(out, pairing, rows, current, others)
     for key, edits in lost.items():
         para = base_paras[key]
         first = edits[0]

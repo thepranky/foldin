@@ -150,6 +150,8 @@ class ParaInsert:
     beside: str = ""
     # A new row or table as it is laid out (``layout``): 100 under Price is not 100 under Limit.
     cells: tuple = ()
+    # Where it goes among the other new clauses at its place, as everybody ordered them (planning sets it).
+    place: float = field(default=0.0, compare=False)
 
 
 @dataclass(frozen=True)
@@ -822,6 +824,7 @@ def _pair_edits(index, pairing, author, before, after):
         start, end = to_raw(pairing.ib, len(base.text), a1), to_raw(pairing.ib, len(base.text), a2)
         cs, ce = to_raw(pairing.ic, len(copy.text), b1), to_raw(pairing.ic, len(copy.text), b2)
         spans = [s for s in copy.deleted if cs <= s.offset <= ce] or _whole(_struck_beside(copy, cs, ce), start, end)
+        start, end, cs, ce = _where_struck(base.text, copy.text, start, end, cs, ce, spans)
         # A retyped phrase keeps some of its words, so the deletion may sit a few words away from the word that differs.
         # Text next to the gap that someone inserted with tracking shows who made the change.
         beside = [a for a in copy.inserted_by[max(0, cs - 1):ce + 1] if a is not None]
@@ -846,7 +849,8 @@ def _pair_edits(index, pairing, author, before, after):
                 edits.append(Edit(index, base.story, base.key, start, end, copy.text[s2:e2], name, None, "tracked" if tracked else "untracked",
                                   settings_between(old, new, run), None if same_link else link, past_note=past_note,
                                   notes=tuple((n.offset - s2, f"{n.kind}:{n.id}") for n in copy.notes
-                                                if s2 < n.offset < e2 or n.offset == s2 == cs and start != end)))
+                                                if s2 < n.offset < e2 or n.offset == s2 == cs and start != end),
+                                  struck=_struck_by(base.text, start, end, spans) if start != end else ()))
                 start = end
     return edits, automatic
 
@@ -873,21 +877,34 @@ SHIFT = 8
 
 
 def _struck_by(text, start, end, spans):
-    """Who struck out which part of text[start:end], when several people did and their struck-out words make up
+    """Who struck out which part of text[start:end], when several people did and their struck-out words are
     exactly this deletion: (how many characters, who, when), left to right. The deletion itself stays one change."""
-    joined = "".join(s.text for s in spans)
-    if len({s.author for s in spans}) < 2 or len(joined) != end - start:
+    if len({s.author for s in spans}) < 2 or text[start:end] != "".join(s.text for s in spans):
         return ()
-    left = text[:start] + text[end:]
-    for at in range(max(0, start - SHIFT), min(len(text) - len(joined), start + SHIFT) + 1):
-        if text[at:at + len(joined)] == joined and text[:at] + text[at + len(joined):] == left:
-            cuts, position = [], at
-            for span in spans[:-1]:
-                position += len(span.text)
-                cuts.append(position - at + start)  # the same place in the deletion as the comparison placed it
-            edges = [start, *cuts, end]
-            return tuple((b - a, s.author, s.date) for a, b, s in zip(edges, edges[1:], spans))
-    return ()
+    return tuple((len(s.text), s.author, s.date) for s in spans)
+
+
+def _where_struck(old, new, start, end, cs, ce, spans):
+    """Where several people's struck-out words really are, when the comparison put the deletion a few spaces off.
+
+    The same words a few places along leave the same text; new words can take in the spaces on either side.
+    """
+    joined = "".join(s.text for s in spans)
+    if len({s.author for s in spans}) < 2 or old[start:end] == joined:
+        return start, end, cs, ce
+    if cs == ce:
+        left = old[:start] + old[end:]
+        for at in range(max(0, start - SHIFT), min(len(old) - len(joined), start + SHIFT) + 1):
+            if old[at:at + len(joined)] == joined and old[:at] + old[at + len(joined):] == left:
+                return at, at + len(joined), cs + at - start, cs + at - start
+        return start, end, cs, ce
+    for before in range(min(SHIFT, start, cs) + 1):
+        for after in range(SHIFT + 1):
+            s, e = start - before, end + after
+            if (old[s:e] == joined and not old[s:start].strip() and not old[end:e].strip()
+                    and new[cs - before:cs] == old[s:start] and new[ce:ce + after] == old[end:e]):
+                return s, e, cs - before, ce + after
+    return start, end, cs, ce
 
 
 def _same_look(copy, looks, start, end):
