@@ -26,6 +26,7 @@ from foldin.changes import (
     near,
     nearest,
     normalize,
+    note_layout,
     para_index,
     unplaced_change,
 )
@@ -72,7 +73,7 @@ def _identity(item):
     if isinstance(item, Layout):
         return ("layout", item.story, item.para_key, tuple((s.name, s.new) for s in item.settings))
     if isinstance(item, NoteInsert):
-        return ("note", item.story, item.para_key, item.offset, normalize(item.note.text)[0])
+        return ("note", item.story, item.para_key, item.offset, normalize(item.note.text)[0], note_layout(item.note.xml))
     if isinstance(item, NoteDelete):
         return ("no note", item.note_story)
     if isinstance(item, ParaDelete):

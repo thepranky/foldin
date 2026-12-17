@@ -32,6 +32,7 @@ from foldin.changes import (
     _Looks,
     apply_edits,
     char_opcodes,
+    layout,
     lost_in_clash,
     near,
     nearest,
@@ -211,6 +212,8 @@ def _already_there(item, rows, current, earlier):
         kind = {"p": "para", "tr": "row", "tbl": "table"}[etree.QName(element).localname]
         if kind != item.kind or [normalize(p.text)[0] for p in paras] != wanted or len(list(element.iterancestors(W + "tbl"))) != item.depth:
             continue
+        if kind != "para" and layout(element, paras, story) != item.cells:
+            continue  # the same words in other cells
         # Blank lines are all alike: only the very next one is the same one.
         if any(wanted) or paras[0].index == (para_index(earlier) + 1 if earlier else 0):
             return block
@@ -365,7 +368,7 @@ def _rival_clauses(out, fresh, added, base_paras, current):
             element = paras[0].element(current.stories[paras[0].story]) if block is paras[0] else block.element
             kind = {"p": "para", "tr": "row", "tbl": "table"}[etree.QName(element).localname]
             if kind == item.kind and any(p.text.strip() for p in paras) and not all(normalize(p.text)[0] in old for p in paras):
-                beside = " | ".join(p.text for p in paras if p.text.strip())
+                beside = " | ".join(p.text for p in paras if p.text.strip() or kind != "para")  # empty cells keep their place
                 out.edits[:] = [replace(i, beside=beside) if i is item else i for i in out.edits]
                 break
 

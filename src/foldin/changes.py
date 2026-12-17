@@ -146,7 +146,7 @@ class ParaInsert:
     noted: bool = False
     # Other new wording that the current version has at this place, which this clashes with.
     beside: str = ""
-    # A new row or table: each row's cells, each cell's paragraphs. 100 under Price is not 100 under Limit.
+    # A new row or table as it is laid out (``layout``): 100 under Price is not 100 under Limit.
     cells: tuple = ()
 
 
@@ -425,14 +425,50 @@ def _joined(opcodes, a):
     return out
 
 
-def _cells(paras, story):
-    """The words of each cell of new rows, row by row, so that a figure in one column never matches the same figure in another."""
-    rows = {}
-    for para in paras:
-        cell = next(para.element(story).iterancestors(W + "tc"), None)
-        row = cell.getparent() if cell is not None else None
-        rows.setdefault(row, {}).setdefault(cell, []).append(normalize(para.text)[0])
-    return tuple(tuple(tuple(words) for words in cells.values()) for cells in rows.values())
+def layout(element, paras, story):
+    """The words of new rows or a new table laid out as they stand: rows, cells, nested tables and skipped grid columns.
+
+    A figure in one column must never match the same figure in another, nor a
+    cell's second paragraph the next cell's first.
+    """
+    return _shape(element, {p.element(story): normalize(p.text)[0] for p in paras})
+
+
+def note_layout(raw):
+    """The same for a footnote or endnote as a copy has it, from its XML."""
+    root = etree.fromstring(raw)
+    words = {p: normalize("".join(t.text or "" for t in p.iter(W + "t") if next(t.iterancestors(W + "p")) is p))[0] for p in root.iter(W + "p")}
+    return _shape(root, words)
+
+
+def _inside(node, tags):
+    """The paragraphs and tables (or ``tags``) that belong to ``node`` itself, not to a cell or table within it."""
+    for found in node.iter(*tags):
+        if found is not node and next(found.iterancestors(W + "tc", W + "tbl", W + "tr"), node) is node:
+            yield found
+
+
+def _setting(node, properties, name):
+    found = node.find(f"{W}{properties}/{W}{name}")
+    return found.get(W + "val", "") if found is not None else ""
+
+
+def _shape(node, words):
+    tag = etree.QName(node).localname
+    if tag == "p":
+        return words.get(node)
+    if tag == "tbl":
+        return ("table", tuple(s for row in _inside(node, [W + "tr"]) if (s := _shape(row, words)) is not None))
+    if tag == "tr":
+        cells = tuple(_shape(cell, words) for cell in _inside(node, [W + "tc"]))
+        if not any(cells):
+            return None  # a row that isn't there: struck out, or never read
+        return ("row", _setting(node, "trPr", "gridBefore"), _setting(node, "trPr", "gridAfter"), cells)
+    if tag == "tc":
+        merged = node.find(f"{W}tcPr/{W}vMerge")
+        return ("cell", _setting(node, "tcPr", "gridSpan"), merged.get(W + "val", "continue") if merged is not None else "",
+                tuple(s for part in _inside(node, [W + "p", W + "tbl"]) if (s := _shape(part, words)) is not None))
+    return ("block", tuple(s for part in _inside(node, [W + "p", W + "tbl"]) if (s := _shape(part, words)) is not None))
 
 
 def char_opcodes(a, b):
@@ -886,7 +922,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
         numbers, lists = _numbers(base_package), {}
         for para in paras:
             insert_anchor[para.key] = after
-        words = " | ".join(p.text for p in paras if p.text.strip())
+        words = " | ".join(p.text for p in paras if p.text.strip() or kind != "para")  # empty cells keep their place
         if kind == "para" and _all_automatic(paras[0]):
             return 1
         links, inside = _links_in(element, copy_package, copy_story.part)
@@ -916,7 +952,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
         edits.append(ParaInsert(input, story, after, words if kind != "para" else paras[0].text, tracked or author, None,
                                 etree.tostring(source, with_tail=False), "tracked" if tracked else "untracked", kind, step.before,
                                 len(list(element.iterancestors(W + "tbl"))), wrappers(element), tuple(p.text for p in paras), notes, links,
-                                noted=any(p.key in both_new for p in paras), cells=_cells(paras, copy_story) if kind != "para" else ()))
+                                noted=any(p.key in both_new for p in paras), cells=layout(element, paras, copy_story) if kind != "para" else ()))
         return 0
 
     def left_behind():
