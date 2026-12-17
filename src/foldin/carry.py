@@ -465,7 +465,9 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         regions = _regions(pairing)
         if isinstance(item, ParaDelete):
             placed = replace(item, para_key=now.key, row=(before.get(item.row) or now.key) if item.row else None)
-            if regions:
+            notes = [f"{n.kind}:{n.id}" for n in base_paras[item.para_key].notes]
+            # A footnote of the clause has changed since: taking the clause out would take that change with it.
+            if regions or any(_note_words(base, n) != _note_words(current, names.get(n)) for n in notes if n in names):
                 out.collisions.append(Collision(item.story, now.key, 0, len(now.text), [replace(placed, was=pairing.copy.text)], True))
             else:
                 out.edits.append(placed)

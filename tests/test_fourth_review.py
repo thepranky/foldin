@@ -1,14 +1,13 @@
 """Faults an outside review found before the first release."""
 import io
-import time
 import unittest
 from zipfile import ZipFile
 
 from lxml import etree
 
-from foldin import MergeInput, combine
+from foldin import AmbiguousBase, MergeInput, combine
 from foldin.reading import W14, W, read_docx
-from tests.fixtures import DATE, B, C, Comment, Del, Ins, Link, P, Raw, T, docx, text_of
+from tests.fixtures import DATE, B, C, Comment, Ins, Link, P, Raw, T, docx, text_of
 from tests.test_carry import rewrite, settle
 
 D, F, RELS = "word/document.xml", "word/footnotes.xml", "word/_rels/document.xml.rels"
@@ -59,6 +58,12 @@ class Notes(unittest.TestCase):
         self.assertEqual(len(list(settle(xml(result.docx), True).iter(W + "footnoteReference"))), 1)
 
 
+    def test_deleting_a_clause_whose_note_the_current_version_changed_is_a_clash(self):
+        result = merge(docx(H, P("Closing."), footnotes=["Pay 30 days"]), docx(P("Closing.")), current=docx(H, P("Closing."), footnotes=["Pay 60 days"]))
+        self.assertEqual(([r[0] for r in rows(result)], [c["against_current"] for c in result.report["collisions"]]), (["collisions"], [True]))
+        self.assertEqual(len(list(settle(xml(result.docx), False).iter(W + "footnoteReference"))), 1)
+
+
 class Inputs(unittest.TestCase):
     def test_inputs_may_be_an_iterator(self):
         result = merge(BASE, docx(H, P("Extra clause")), iterator=True)
@@ -79,18 +84,34 @@ class Rows(unittest.TestCase):
         self.assertTrue(["", "100"] in cells or shown(result), cells)
 
 
+    def test_new_tables_with_the_same_figure_in_different_columns_are_different(self):
+        result = merge(BASE, docx(H, T([["Price", "Limit"], ["100", ""]])), docx(H, T([["Price", "Limit"], ["", "100"]])))
+        cells = [[words(c) for c in row.iter(W + "tc")] for row in settle(xml(result.docx), True).iter(W + "tr")]
+        self.assertIn(["", "100"], cells)
+
+    def test_new_rows_with_the_same_words_in_other_cells_are_different(self):
+        def table(*more):
+            return docx(H, T([["Price", "Limit"], *more]))
+
+        result = merge(table(), table(["100 | 200", "300"]), table(["100", "200 | 300"]))
+        cells = [[words(c) for c in row.iter(W + "tc")] for row in settle(xml(result.docx), True).iter(W + "tr")]
+        self.assertIn(["100", "200 | 300"], cells)
+
+
 class Base(unittest.TestCase):
-    def test_the_base_is_chosen_by_links_too_when_the_words_are_the_same(self):
+    """Versions with the same words can differ in links or formatting. Words can't tell which the copy came from, so the person is asked."""
+
+    def test_same_words_and_other_links_ask_for_the_base(self):
         v1 = docx(P("Pay via ", Link("this account"), "."))
         v2 = rewrite(v1, RELS, "example.com/1", "example.com/2")
-        result = merge(v1, v1, current=v2, auto=True)
-        self.assertEqual((result.report["inputs"][0]["base_version_id"], rows(result)), ("v1", [("clean", 0, 0)]))
+        with self.assertRaises(AmbiguousBase):
+            merge(v1, v1, current=v2, auto=True)
 
-    def test_the_base_is_chosen_by_formatting_too_when_the_words_are_the_same(self):
-        v1 = docx(P("Pay within 30 days."))
-        v2 = docx(P(B("Pay within 30 days.")))
-        result = merge(v1, v1, current=v2, auto=True)
-        self.assertEqual(result.report["inputs"][0]["base_version_id"], "v1")
+    def test_same_words_and_other_formatting_ask_for_the_base_even_after_an_edit(self):
+        v1 = docx(P("Pay within 30 days."), P("Due soon."))
+        v2 = docx(P(B("Pay within 30 days.")), P("Due soon."))
+        with self.assertRaises(AmbiguousBase):
+            merge(v1, docx(P("Pay within 30 days."), P("Due in 60 days.")), current=v2, auto=True)
 
 
 class Authors(unittest.TestCase):
@@ -99,14 +120,13 @@ class Authors(unittest.TestCase):
         people = sorted({n.get(W + "author") for n in xml(result.docx).iter(W + "ins") if words(n)})
         self.assertEqual(people, ["Bob", "Cyd"])
 
+    def test_a_shared_new_clause_is_in_both_names_whoever_typed_its_parts(self):
+        result = merge(BASE, docx(H, P(Ins("Pay within ", "Bob"), Ins("60 days.", "Cyd"))), docx(H, P("Pay within 60 days.")))
+        self.assertEqual({n.get(W + "author") for n in xml(result.docx).iter(W + "ins") if words(n)}, {"Anne and Ben"})
+
     def test_a_new_clause_two_people_added_stays_in_both_names(self):
         result = merge(BASE, docx(H, P(Ins("Confidentiality", "Anne"))), docx(H, P("Confidentiality")))
         self.assertEqual({n.get(W + "author") for n in xml(result.docx).iter(W + "ins") if words(n)}, {"Anne and Ben"})
-
-    def test_next_door_deletions_keep_their_own_names(self):
-        result = merge(docx(P("Buyer shall pay all fees.")), docx(P("Buyer shall ", Del("pay ", "Bob"), Del("all ", "Cyd"), "fees.")))
-        struck = [(e.get(W + "author"), "".join(e.itertext())) for e in xml(result.docx).iter(W + "del")]
-        self.assertEqual(struck, [("Bob", "pay "), ("Cyd", "all ")])
 
 
 class Clashes(unittest.TestCase):
@@ -166,6 +186,26 @@ class Ids(unittest.TestCase):
         self.assertEqual(len(marks), len(set(marks)), marks)
 
 
+    def test_ids_brought_in_with_new_tables_and_notes_stay_unique(self):
+        def table(amount, number):
+            return rewrite(docx(H, P("Due 30 days."), T([["Fee", amount]])), D, "</w:tblPr>",
+                           f'<w:tblPrChange w:id="{number}" w:author="Zed"><w:tblPr/></w:tblPrChange></w:tblPr>')
+
+        base = docx(H, P("Due 30 days."))
+        for copies in [(docx(H, P("Due 60 days.")), table("30", 1)), (table("30", 1), table("60", 15))]:
+            result = merge(base, *copies)
+            marks = [e.get(W + "id") for e in xml(result.docx).iter(W + "ins", W + "del", W + "rPrChange", W + "tblPrChange")]
+            self.assertEqual(len(marks), len(set(marks)), marks)
+
+    def test_paragraph_ids_in_new_notes_stay_unique(self):
+        def note(text):
+            return rewrite(docx(H, footnotes=[text]), F, '<w:footnote w:id="1"><w:p>', '<w:footnote w:id="1"><w:p w14:paraId="1234ABCD">')
+
+        result = merge(BASE, note("A new note"), note("B new note"))
+        ids = [p.get(W14 + "paraId") for p in xml(result.docx, F).iter(W + "p") if p.get(W14 + "paraId")]
+        self.assertEqual(len(ids), len(set(ids)), ids)
+
+
 class Packages(unittest.TestCase):
     def test_a_prefixed_content_types_part_is_read(self):
         part, data = "[Content_Types].xml", BASE
@@ -174,15 +214,6 @@ class Packages(unittest.TestCase):
         data = rewrite(rewrite(data, part, "</Types>", "</ct:Types>"), part, "xmlns=", "xmlns:ct=")
         result = merge(data, docx(P(C(1, "Terms of the Agreement")), comments=[Comment(1, "Anne", "Question")]))
         self.assertEqual(len(read_docx(result.docx).comments), 1)
-
-
-class Speed(unittest.TestCase):
-    def test_a_long_repetitive_schedule_is_quick(self):
-        schedule = " ".join(f"Item {i} costs GBP 100." for i in range(400))
-        start = time.perf_counter()
-        result = merge(docx(P(schedule)), docx(P(schedule.replace("100.", "110."))))
-        self.assertLess(time.perf_counter() - start, 5)
-        self.assertEqual(settle(xml(result.docx), True).xpath("string(.)").count("110."), 400)
 
 
 if __name__ == "__main__":

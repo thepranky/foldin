@@ -155,12 +155,6 @@ def combine(current, inputs, versions, *, when, title="this document", signed="F
             if found.state == "ambiguous":
                 raise AmbiguousBase(index, item.name, found.candidates)
             base_id = found.version_id
-            if len(found.candidates) > 1 and found.candidates[1][1] == 1.0:
-                # The same words: the base is the one this copy changed least, links and formatting included.
-                def size(version_id):
-                    out = changes_for(index, version(version_id), copy, author=item.author, signed=signed)
-                    return len(out.edits) + len(out.others)
-                base_id = min((v for v, similarity in found.candidates if similarity == 1.0), key=size)
         base = version(base_id)
         if base_id == current_id:
             copies[index] = copy

@@ -66,12 +66,17 @@ def match_base(copy, versions) -> BaseMatch:
             continue
         differ, total = distance(target, paragraphs)
         rows.append((version_id, differ, round(1 - differ / total, 4) if total else 0.0))
-    if same:  # several versions may have these words and differ only in links or formatting
+    if len(same) > 1:  # versions with the same words differ in links or formatting, which words can't tell apart
+        return BaseMatch("ambiguous", None, same)
+    if same:
         return BaseMatch("match", same[0][0], same)
     rows.sort(key=lambda row: row[1])
     candidates = [(version_id, similarity) for version_id, _, similarity in rows]
     if not rows or rows[0][2] < UNRELATED_BELOW:
         return BaseMatch("unrelated", None, candidates)
+    twins = [(v, s) for v, _, s in rows[1:] if texts[v] == texts[rows[0][0]]]
+    if twins:  # the closest version has the same words as another
+        return BaseMatch("ambiguous", None, [candidates[0], *twins])
     if len(rows) > 1:
         between = distance(texts[rows[0][0]], texts[rows[1][0]])[0]
         if rows[1][1] - rows[0][1] < CLOSE_CALL_SHARE * between:

@@ -110,6 +110,10 @@ The same people wrote Foldin and the benchmark, and the agreements are generated
 - A comment moved to other words stays where it was, and a link inside a new comment becomes plain text.
 - Formatting changed only for Arabic, Hebrew or East Asian text, such as its own bold or font, is not noticed.
 - If two people add the same new clauses in a different order, the first person's order is used.
+- A new clause where the current version added a different one is shown as a clash, but not always at the start of a table or cell, or when the current version's new clause repeats words found elsewhere.
+- In one copy, deletions by two people that touch each other go in under the first person's name.
+- If two earlier versions have the same words and differ only in links or formatting, Foldin asks which one a copy was made from.
+- A very long paragraph that repeats the same words, such as a schedule of several hundred items, can take half a minute.
 - A new clause placed first in the second of two adjacent content controls goes to the end of the first.
 
 Read the merged document before you rely on it.

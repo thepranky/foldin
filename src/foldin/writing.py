@@ -70,9 +70,9 @@ W14_NS = W14[1:-1]
 W15_NS = W15[1:-1]
 MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 REVISIONS = {W + "ins", W + "del", W + "moveTo", W + "moveFrom"}
-# Tracked changes, each with a number of its own.
-NUMBERED_CHANGES = [*REVISIONS, *(W + t for t in ("rPrChange", "pPrChange", "sectPrChange", "tblPrChange", "trPrChange", "tcPrChange",
-                                                  "tblGridChange", "tblPrExChange", "numberingChange", "cellIns", "cellDel", "cellMerge"))]
+# Changes to formatting and tables that a copied paragraph, row, table or note may carry, each numbered.
+CHANGE_MARKS = [W + t for t in ("rPrChange", "pPrChange", "sectPrChange", "tblPrChange", "tblPrExChange", "trPrChange", "tcPrChange",
+                                "tblGridChange", "numberingChange", "cellIns", "cellDel", "cellMerge")]
 # Elements whose children are paragraphs and tables.
 CONTAINERS = {W + t for t in ("body", "tc", "footnote", "endnote", "hdr", "ftr", "txbxContent", *BLOCK_WRAPPERS)}
 # The marks around words moved with tracking.
@@ -747,6 +747,7 @@ class _Writer:
         element = etree.fromstring(note.xml, parser=PARSER)
         element.set(W + "id", number)
         self._plain(element)
+        self._fresh_ids(element)
         self._import_links(element, dict(note.links), f"word/{note.kind}s.xml")
         for style in list(element.iter(W + "pStyle", W + "rStyle")):
             if not self._has_style(style.get(W + "val")):
@@ -977,8 +978,8 @@ class _Writer:
             who = run.attrib.pop(BY, None)
             if run.getparent().tag in REVISIONS:
                 continue
-            # A clause several people added is in all their names, whoever of them used tracking.
-            wrapper = self._revision("ins", who if who and sharers(author, [who]) is None else author)
+            # A clause several people added is in all their names: rejecting one of them must not take out what the others wrote.
+            wrapper = self._revision("ins", who if who and len(self.owning) == 1 and sharers(author, [who]) is None else author)
             run.addprevious(wrapper)
             wrapper.append(run)
 
@@ -1049,10 +1050,20 @@ class _Writer:
             self.next_revision += 1
         return out
 
+    def _fresh_ids(self, element):
+        """What comes in from a copy brings the copy's numbers, which this file or another copy may use too."""
+        for paragraph in element.iter(W + "p"):
+            for name in (f"{{{W14_NS}}}paraId", f"{{{W14_NS}}}textId"):
+                paragraph.attrib.pop(name, None)
+        for node in element.iter(*CHANGE_MARKS):
+            node.set(W + "id", str(self.next_revision))
+            self.next_revision += 1
+
     def _clean_inserted(self, element, item):
         """A copy's paragraph, row or table, ready to insert: its own revisions accepted, its links and footnotes brought along."""
         _remember_inserters(element)
         self._plain(element, targets=self._targets(element))
+        self._fresh_ids(element)
         self._import_links(element, dict(item.links), self.stories[item.story].part)
         known = {(n.kind, n.id) for n in item.notes}
         for mark in list(element.iter(*NOTES)):
@@ -1267,10 +1278,10 @@ class _Writer:
                 twins[position][:] = [deepcopy(c) for c in content]
 
     def renumber_split_changes(self):
-        """Splitting a run copies its formatting change, and a file may already repeat a number. Give each its own."""
+        """Splitting a run copies its formatting change, whoever made it. Give each copy its own number."""
         seen = set()
         for tree in self.trees.values():
-            for node in tree.getroot().iter(*NUMBERED_CHANGES):
+            for node in tree.getroot().iter(W + "rPrChange", W + "pPrChange"):
                 number = node.get(W + "id")
                 if number in seen:
                     if number in self.owners:

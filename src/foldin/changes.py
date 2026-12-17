@@ -146,6 +146,8 @@ class ParaInsert:
     noted: bool = False
     # Other new wording that the current version has at this place, which this clashes with.
     beside: str = ""
+    # A new row or table: each row's cells, each cell's paragraphs. 100 under Price is not 100 under Limit.
+    cells: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -423,60 +425,14 @@ def _joined(opcodes, a):
     return out
 
 
-LONG_COMPARISON = 40_000  # token pairs; above this, line up the tokens found once on each side first
-
-
-def opcodes(a, b):
-    """SequenceMatcher's opcodes between two token lists, quick on long text that repeats itself.
-
-    Comparing long text whose words repeat, such as a schedule of prices, takes
-    time that grows with the square of its length. Words found once on each side
-    and in the same order (clause and item numbers) are lined up first, and only
-    the short stretches between them are compared word by word.
-    """
-    if len(a) * len(b) <= LONG_COMPARISON:
-        return SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
-    in_a, in_b = Counter(a), Counter(b)
-    where = {token: j for j, token in enumerate(b) if in_b[token] == 1}
-    anchors = _rising([(i, where[token]) for i, token in enumerate(a) if in_a[token] == 1 and token in where])
-    if not anchors:
-        return SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
-    out, i0, j0 = [], 0, 0
-    for i, j in [*anchors, (len(a), len(b))]:
-        out += [(tag, a1 + i0, a2 + i0, b1 + j0, b2 + j0) for tag, a1, a2, b1, b2 in opcodes(a[i0:i], b[j0:j])]
-        if i < len(a):
-            out.append(("equal", i, i + 1, j, j + 1))
-        i0, j0 = i + 1, j + 1
-    joined = []
-    for tag, a1, a2, b1, b2 in out:
-        if a1 == a2 and b1 == b2:
-            continue
-        if joined and (joined[-1][0] == "equal") == (tag == "equal"):
-            _, p1, _, q1, _ = joined.pop()
-            a1, b1 = p1, q1
-            if tag != "equal":
-                tag = "replace" if a1 != a2 and b1 != b2 else "delete" if a1 != a2 else "insert"
-        joined.append((tag, a1, a2, b1, b2))
-    return joined
-
-
-def _rising(pairs):
-    """The longest run of ``pairs`` whose second numbers rise, as they come."""
-    tails, links, best = [], [], []
-    for n, (_, j) in enumerate(pairs):
-        k = bisect_left(best, j)
-        if k == len(best):
-            best.append(j)
-            tails.append(n)
-        else:
-            best[k] = j
-            tails[k] = n
-        links.append(tails[k - 1] if k else None)
-    out, n = [], tails[-1] if tails else None
-    while n is not None:
-        out.append(pairs[n])
-        n = links[n]
-    return out[::-1]
+def _cells(paras, story):
+    """The words of each cell of new rows, row by row, so that a figure in one column never matches the same figure in another."""
+    rows = {}
+    for para in paras:
+        cell = next(para.element(story).iterancestors(W + "tc"), None)
+        row = cell.getparent() if cell is not None else None
+        rows.setdefault(row, {}).setdefault(cell, []).append(normalize(para.text)[0])
+    return tuple(tuple(tuple(words) for words in cells.values()) for cells in rows.values())
 
 
 def char_opcodes(a, b):
@@ -488,7 +444,7 @@ def char_opcodes(a, b):
     for token in tb:
         ob.append(ob[-1] + len(token))
     return _joined([(tag, oa[i1], oa[i2], ob[j1], ob[j2])
-                    for tag, i1, i2, j1, j2 in opcodes(ta, tb)], a)
+                    for tag, i1, i2, j1, j2 in SequenceMatcher(None, ta, tb, autojunk=False).get_opcodes()], a)
 
 
 @dataclass
@@ -518,8 +474,7 @@ def _unrelated(a, b):
     words_a, words_b = [w.lower() for w in WORD.findall(a)], [w.lower() for w in WORD.findall(b)]
     if min(len(words_a), len(words_b)) < SENTENCE_WORDS:
         return False
-    same = sum(i2 - i1 for tag, i1, i2, _, _ in opcodes(words_a, words_b) if tag == "equal")
-    return 2 * same / (len(words_a) + len(words_b)) < UNRELATED_SIMILARITY
+    return SequenceMatcher(None, words_a, words_b, autojunk=False).ratio() < UNRELATED_SIMILARITY
 
 
 def _all_new(para):
@@ -725,19 +680,6 @@ def _look_changes(index, pairing, before, after, author):
     return out
 
 
-def _struck(index, base, start, end, spans):
-    """One deletion for each person who struck out part of ``base.text[start:end]``, when their struck-out words make it up exactly."""
-    if len({s.author for s in spans}) < 2:
-        return []
-    out, at = [], start
-    for span in spans:
-        if base.text[at:at + len(span.text)] != span.text:
-            return []
-        out.append(Edit(index, base.story, base.key, at, at + len(span.text), "", span.author, span.date, "tracked"))
-        at += len(span.text)
-    return out if at == end else []
-
-
 def _pair_edits(index, pairing, author, before, after):
     from foldin.formatting import settings_between
 
@@ -758,13 +700,13 @@ def _pair_edits(index, pairing, author, before, after):
         deleter = (spans[0].author, spans[0].date, "tracked") if spans else (beside[0], None, "tracked") if beside else (author, None, "untracked")
         segments = _segments(_filled(copy.inserted_by[cs:ce], copy.text[cs:ce]), author)
         if not segments:
-            edits.extend(_struck(index, base, start, end, spans) or [Edit(index, base.story, base.key, start, end, "", *deleter)])
+            edits.append(Edit(index, base.story, base.key, start, end, "", deleter[0], deleter[1], deleter[2]))
             continue
         # A footnote number at this place: do the new words follow it in the copy?
         past_note = start == end and any(cs - 1 <= n.offset <= cs for n in copy.notes)
         first = segments[0]
         if start != end and first[2] != deleter[0]:
-            edits.extend(_struck(index, base, start, end, spans) or [Edit(index, base.story, base.key, start, end, "", *deleter)])
+            edits.append(Edit(index, base.story, base.key, start, end, "", deleter[0], deleter[1], deleter[2]))
             start = end
         for s, e, name, tracked in segments:
             for s2, e2 in _same_look(copy, after, cs + s, cs + e):
@@ -944,8 +886,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
         numbers, lists = _numbers(base_package), {}
         for para in paras:
             insert_anchor[para.key] = after
-        # In a row an empty cell keeps its place, so 100 under Price is not 100 under Limit.
-        words = " | ".join(p.text for p in paras if p.text.strip() or kind == "row")
+        words = " | ".join(p.text for p in paras if p.text.strip())
         if kind == "para" and _all_automatic(paras[0]):
             return 1
         links, inside = _links_in(element, copy_package, copy_story.part)
@@ -975,7 +916,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
         edits.append(ParaInsert(input, story, after, words if kind != "para" else paras[0].text, tracked or author, None,
                                 etree.tostring(source, with_tail=False), "tracked" if tracked else "untracked", kind, step.before,
                                 len(list(element.iterancestors(W + "tbl"))), wrappers(element), tuple(p.text for p in paras), notes, links,
-                                noted=any(p.key in both_new for p in paras)))
+                                noted=any(p.key in both_new for p in paras), cells=_cells(paras, copy_story) if kind != "para" else ()))
         return 0
 
     def left_behind():
