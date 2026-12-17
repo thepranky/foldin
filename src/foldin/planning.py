@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass, field, replace
 
 from foldin.changes import (
@@ -84,27 +85,33 @@ def _identity(item):
 def _tell_apart(changesets):
     """Number the new lines that read alike, so that only lines that are the same one count as made by several people.
 
-    A long clause is the same one wherever it stands among the new ones. A short
-    line, such as "[Reserved]", is the same one only under the same new line, or
-    when it carries the same person's name.
+    A long clause is the same one wherever it stands among the new ones, as long
+    as the clauses it shares keep their order: the same clauses in another order
+    are another proposal. A short line, such as "[Reserved]", is the same one only
+    under the same new line, or when it carries the same person's name.
     """
-    kept = {}  # what it says and where -> [(number, author, the line above)]
+    kept = {}  # what it says and where -> [(number, author, the line above, its rank in the gap)]
+    ranks = Counter()  # gap -> how many lines it has
     for changes in changesets:
-        used, above = set(), {}
+        used, above, reached = set(), {}, {}
         for position, item in enumerate(changes.edits):
             if not isinstance(item, ParaInsert):
                 continue
             same = _identity(replace(item, nth=0))
             gap = (item.story, item.after_key, item.before, item.depth)
-            over = above.get(gap)
+            over, last = above.get(gap), reached.get(gap, -1)
             rows = kept.setdefault(same, [])
             long = item.kind != "para" or len(item.text.split()) >= SENTENCE_WORDS
-            nth = next((n for n, who, under in rows if (same, n) not in used and (long or who == item.author or under == over)), None)
-            if nth is None:
-                nth = len(rows)
-                rows.append((nth, item.author, over))
+            found = next(((n, rank) for n, who, under, rank in rows
+                          if (same, n) not in used and (long and rank > last or who == item.author or under == over)), None)
+            if found is None:
+                found = (len(rows), ranks[gap])
+                rows.append((found[0], item.author, over, found[1]))
+                ranks[gap] += 1
+            nth, rank = found
             used.add((same, nth))
             above[gap] = (*same, nth)
+            reached[gap] = max(last, rank)
             changes.edits[position] = replace(item, nth=nth)
 
 

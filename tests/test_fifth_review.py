@@ -126,5 +126,36 @@ class Schedules(unittest.TestCase):
         self.assertEqual(text, "One rule applies. The parties agree in writing. [Note: check this.]")
 
 
+
+class Order(unittest.TestCase):
+    FIRST = P("The Buyer shall first lodge the deposit with the Bank.")
+    SECOND = P("The Seller shall then transfer all shares to the Buyer.")
+
+    def text(self, data, accept):
+        """The clauses with everything by the people in ``accept`` accepted and the rest rejected; True accepts all."""
+        root = xml(data)
+        for mark in root.iter(W + "ins"):
+            names = set(mark.get(W + "author", "").replace(" and ", ", ").split(", "))
+            mark.tag = W + ("ins" if accept is True or names & accept else "del")
+        return ["".join(t.text or "" for t in p.iter(W + "t")) for p in settle(root, True).iter(W + "p")][1:]
+
+    def test_the_same_clauses_in_another_order_are_a_clash_and_each_view_keeps_its_order(self):
+        result = merge(BASE, docx(H, self.FIRST, self.SECOND), docx(H, self.SECOND, self.FIRST))
+        self.assertEqual(len(result.report["collisions"]), 1)
+        first, second = "The Buyer shall first lodge the deposit with the Bank.", "The Seller shall then transfer all shares to the Buyer."
+        self.assertEqual(self.text(result.docx, {"Anne"}), [first, second])
+        self.assertEqual(self.text(result.docx, {"Ben"}), [second, first])
+
+    def test_the_same_clauses_in_the_same_order_are_one_change(self):
+        result = merge(BASE, docx(H, self.FIRST, self.SECOND), docx(H, self.FIRST, self.SECOND))
+        self.assertEqual(result.report["collisions"], [])
+        self.assertEqual(len(self.text(result.docx, True)), 2)
+
+    def test_one_of_the_clauses_alone_is_shared_without_a_clash(self):
+        result = merge(BASE, docx(H, self.FIRST, self.SECOND), docx(H, self.SECOND))
+        self.assertEqual(result.report["collisions"], [])
+        self.assertEqual(len(self.text(result.docx, True)), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
