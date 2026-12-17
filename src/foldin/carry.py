@@ -200,10 +200,30 @@ def _carry_paragraph(out, pairing, rows, current):
         out.edits.append(replace(item, para_key=now.key, start=start, end=end))
 
 
+def _leading(item, after, added, current):
+    """For a clause put first in a table, cell or document: the gap the current version's new blocks before the same
+    paragraph are filed under, and those of them that sit right before it, in the same table or cell."""
+    target = next(p for p in current.stories[item.story].paras if p.key == after)
+    story = current.stories[item.story]
+    new = {p.key for rows in added.values() for b in rows for p in _paras_of(b)}
+    at = target.index - 1
+    while at >= 0 and story.paras[at].key in new:
+        at -= 1
+    gap = (item.story, story.paras[at].key if at >= 0 else None)
+    element = target.element(story)
+    if item.kind == "row":
+        element = next(element.iterancestors(W + "tr"), element)
+    leading = []
+    for block in added.get(gap, []):
+        paras = _paras_of(block)
+        top = paras[0].element(story) if block is paras[0] else block.element
+        if top.getparent() is element.getparent() and paras[-1].index < target.index:
+            leading.append(block)
+    return gap, leading
+
+
 def _already_there(item, rows, current, earlier):
     """What the current version has at this place that says the same as a new clause, row or table."""
-    if item.before:
-        return None
     wanted = [normalize(t)[0] for t in item.texts or (item.text,)]
     for block in rows:
         paras = _paras_of(block)
@@ -356,14 +376,19 @@ def _note_changed(base, current, key, now, note_story=None):
     return at is None or before[at] != after[at]
 
 
-def _rival_clauses(out, fresh, added, base_paras, current):
-    """New wording where the current version put other new wording: a clash, as it would be between two copies."""
-    old = {normalize(p.text)[0] for p in base_paras.values()}
+def _rival_clauses(out, fresh, added, base_paras, pairings, current):
+    """New wording where the current version put other new wording: a clash, as it would be between two copies.
+
+    Wording that only moved here from elsewhere is not new: a clause the current version no longer has in its old place.
+    """
+    old = {normalize(p.text)[0] for key, p in base_paras.items() if key not in pairings}
     waiting = {id(i) for i in out.edits}
-    for item, gap in fresh:
+    for item, gap, leading in fresh:
         if not item.text.strip() or id(item) not in waiting:
             continue  # a blank line clashes with nothing, and a moved clause is settled already
         for block in added.get(gap, []):
+            if leading is not None and block not in leading:
+                continue
             paras = _paras_of(block)
             element = paras[0].element(current.stories[paras[0].story]) if block is paras[0] else block.element
             kind = {"p": "para", "tr": "row", "tbl": "table"}[etree.QName(element).localname]
@@ -467,15 +492,20 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                 continue
             after = before.get(item.after_key) if item.after_key else None
             gap = (item.story, after)
+            leading = None
+            if item.before and after is not None:
+                # First in a table, a cell or the document: what the current version put first there is beside it.
+                gap, leading = _leading(item, after, added, current)
             # What this person wrote after a clause that the current version has too stays after it.
             item = replace(item, after_key=after if item.before else reached.get(gap, after))
-            same = _already_there(item, added.get(gap, []), current, item.after_key)
+            same = _already_there(item, added.get(gap, []) if leading is None else leading, current, gap[1] if item.before else item.after_key)
             if same is None:
                 out.edits.append(item)
-                fresh.append((item, gap))
+                fresh.append((item, gap, leading))
                 continue
             added[gap].remove(same)
-            reached[gap] = max(item.after_key or "", _paras_of(same)[-1].key, key=para_index)
+            if not item.before:
+                reached[gap] = max(item.after_key or "", _paras_of(same)[-1].key, key=para_index)
             out.duplicates += 1
             out.unplaced.extend(_unlike(item, same, current))
             continue
@@ -505,7 +535,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         # One person at a time: a combined draft holds several people's changes, and each keeps their own version.
         by_para.setdefault((item.para_key, item.author), (pairing, []))[1].append((item, hit))
     _carry_moved(out, gone, changes, base, base_paras, added, current)
-    _rival_clauses(out, fresh, added, base_paras, current)
+    _rival_clauses(out, fresh, added, base_paras, pairings, current)
     _drop_returns(out, current_paras, current)
     for pairing, rows in by_para.values():
         _carry_paragraph(out, pairing, rows, current)

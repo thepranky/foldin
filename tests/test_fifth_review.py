@@ -157,5 +157,61 @@ class Order(unittest.TestCase):
         self.assertEqual(len(self.text(result.docx, True)), 2)
 
 
+
+A, B = P("The term is one year."), P("Notices go by email.")
+
+
+def first_row(*rows):
+    return docx(A, T([*rows, ["Fee", "10"]]), B)
+
+
+def first_in_cell(*lines):
+    data = docx(A, T([["Fee", "10"]]), B)
+    root = xml(data)
+    cell = next(root.iter(W + "tc"))
+    for at, line in enumerate(lines, 1):
+        cell.insert(at, xml(docx(P(line))).find(f".//{W}p"))
+    return put(data, D, root)
+
+
+def accepted(result):
+    return ["".join(t.text or "" for t in p.iter(W + "t")) for p in settle(xml(result.docx), True).iter(W + "p")]
+
+
+class FirstPlace(unittest.TestCase):
+    """What the current version put first in a table or cell is beside what a copy put first there."""
+
+    def test_a_different_new_first_row_is_a_clash(self):
+        self.assertEqual(len(merge(first_row(), first_row(["Cap", "60"]), current=first_row(["Cap", "45"])).report["collisions"]), 1)
+
+    def test_the_same_new_first_row_goes_in_once(self):
+        result = merge(first_row(), first_row(["Cap", "60"]), current=first_row(["Cap", "60"]))
+        self.assertEqual(accepted(result).count("60"), 1)
+        self.assertEqual(rows(result), [("clean", 0, 1)])
+
+    def test_a_different_first_line_in_a_cell_is_a_clash(self):
+        self.assertEqual(len(merge(first_in_cell(), first_in_cell("Cap 60"), current=first_in_cell("Cap 45")).report["collisions"]), 1)
+
+    def test_the_same_first_line_in_a_cell_goes_in_once(self):
+        result = merge(first_in_cell(), first_in_cell("Cap 60"), current=first_in_cell("Cap 60"))
+        self.assertEqual(accepted(result).count("Cap 60"), 1)
+
+    def test_a_new_line_before_the_table_is_not_beside_its_first_row(self):
+        result = merge(first_row(), first_row(["Cap", "60"]), current=docx(A, P("Cap 45"), T([["Fee", "10"]]), B))
+        self.assertEqual(result.report["collisions"], [])
+
+
+class Repeated(unittest.TestCase):
+    def test_new_wording_that_is_also_found_elsewhere_still_counts_as_new(self):
+        reserved = P("[Reserved]")
+        result = merge(docx(A, B, reserved), docx(A, P("Payment within 60 days."), B, reserved), current=docx(A, reserved, B, reserved))
+        self.assertEqual(len(result.report["collisions"]), 1)
+
+    def test_a_clause_the_current_version_only_moved_here_is_not_new(self):
+        moved = P("Payment is due monthly by transfer.")
+        result = merge(docx(A, B, moved), docx(A, P("Payment within 60 days."), B, moved), current=docx(A, moved, B))
+        self.assertEqual(result.report["collisions"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
