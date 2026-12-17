@@ -108,6 +108,8 @@ class NoteInsert:
     note: Note
     author: str
     date: str | None
+    # Another note's number comes right before it, at the same place, in the copy.
+    past_note: bool = False
 
 
 @dataclass(frozen=True)
@@ -1346,7 +1348,9 @@ def _note_changes(input, base, copy, package, pairings, holders, removed, new, e
             inside[name] = note
         elif para.key in pairings:
             pairing = pairings[para.key]
-            others.append(NoteInsert(input, pairing.base.story, pairing.base.key, pairing.base_position(ref.offset, end=True), note, ref.author or author, None))
+            earlier = para.notes[:next(n for n, r in enumerate(para.notes) if r is ref)]
+            others.append(NoteInsert(input, pairing.base.story, pairing.base.key, pairing.base_position(ref.offset, end=True), note, ref.author or author, None,
+                                     past_note=any(r.offset == ref.offset for r in earlier)))
     edits[:] = [replace(e, notes=tuple((at, inside[found]) for at, found in e.notes if found in inside)) if isinstance(e, Edit) and e.notes else e for e in edits]
 
 

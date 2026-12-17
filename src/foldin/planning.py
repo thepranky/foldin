@@ -19,6 +19,7 @@ from foldin.changes import (
     ParaInsert,
     Unplaced,
     _reads,
+    apply_edits,
     collision_sides,
     collision_versions,
     joined_names,
@@ -331,12 +332,17 @@ def differences(first, second):
             say("Paragraph layout change")
     else:
         return out
-    mine = [normalize(getattr(n, "text", n[1].text if isinstance(n, tuple) else ""))[0] for n in first.notes]
-    for note in second.notes:
+    def seen(note):
         note = note[1] if isinstance(note, tuple) else note
-        if normalize(note.text)[0] not in mine:
+        return note, normalize(note.text)[0], note_layout(note.xml) if getattr(note, "xml", None) else None
+
+    mine = [seen(n)[1:] for n in first.notes]
+    for note, words, shape in map(seen, second.notes):
+        if (words, shape) not in mine:
+            # The same words in a table laid out otherwise is another note too: 100 under Price is not 100 under Limit.
+            how = f"New {note.kind}" if words not in [w for w, _ in mine] else f"{note.kind.capitalize()} layout change"
             out.append(Unplaced(second.input, second.author, second.story, getattr(second, "para_key", None) or getattr(second, "after_key", None),
-                                note.text, f"New {note.kind} by {second.author}"))
+                                note.text, f"{how} by {second.author}"))
     return out
 
 
@@ -556,6 +562,20 @@ def plan(current, changesets, inputs) -> MergePlan:
     touched = {(i.story, i.input) for i in placed if i.story.startswith(("footnote", "endnote"))}
     touched |= {(c.story, m.input) for c in found for m in c.members if c.story.startswith(("footnote", "endnote"))}
     dropped = [e for e in [*placed, *(m for c in found for m in c.members)] if isinstance(e, ParaDelete)]
+    # A clause taken out takes its notes with it, so somebody else's change inside one of them needs a person.
+    holder = {f"{r.kind}:{r.id}": p.key for p in paras.values() for r in p.notes}
+    takers = {}
+    for e in dropped:
+        takers.setdefault(e.para_key, set()).update({e.input, *shared.get(_identity(e), ())})
+    for e in [e for e in placed if isinstance(e, (Edit, ParaInsert)) and not getattr(e, "relink", False)]:
+        whose = takers.get(holder.get(e.story))
+        if whose and e.input not in whose:
+            placed.remove(e)
+            key = getattr(e, "para_key", None) or e.after_key
+            wording = e.text if isinstance(e, ParaInsert) else apply_edits(paras[key].text, [e]) if key in paras else e.text
+            kind = e.story.split(":")[0]
+            unplaced.append(Unplaced(e.input, e.author, e.story, key, wording, f"Change to a {kind} by {e.author}",
+                                     f"the clause with this {kind} was deleted"))
     for item in others:
         if isinstance(item, NoteInsert):
             # A footnote can't go in a clause that somebody else takes out.

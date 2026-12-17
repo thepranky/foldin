@@ -338,6 +338,7 @@ def _carry_layout(out, item, pairing, base, current):
 
 
 def _carry_others(out, changes, pairings, names, base, current):
+    used = set()
     for item in changes.others:
         pairing = pairings.get(item.para_key)
         if isinstance(item, NoteDelete) and item.note_story not in names:
@@ -351,7 +352,11 @@ def _carry_others(out, changes, pairings, names, base, current):
         elif isinstance(item, Layout):
             _carry_layout(out, item, pairing, base, current)
         elif isinstance(item, NoteInsert):
-            out.others.append(replace(item, story=pairing.base.story, para_key=pairing.base.key, offset=pairing.base_position(item.offset, end=True)))
+            offset = pairing.base_position(item.offset, end=True)
+            if _note_there(item, pairing.base, offset, set(names.values()), current, used):
+                out.duplicates += 1  # the current version added the same note at the same place
+                continue
+            out.others.append(replace(item, story=pairing.base.story, para_key=pairing.base.key, offset=offset))
         elif _note_changed(base, current, item.para_key, pairing.base, item.note_story):
             out.unplaced.append(replace(unplaced_change(item), story=pairing.base.story, para_key=pairing.base.key,
                                         detail="the current version has changed this note since"))
@@ -359,12 +364,31 @@ def _carry_others(out, changes, pairings, names, base, current):
             out.others.append(replace(item, story=pairing.base.story, para_key=pairing.base.key, note_story=names.get(item.note_story) or _same_note(base, item, pairing.base)))
 
 
+def _note_there(item, now, offset, old, current, used):
+    """Does the current version have a new note at ``offset`` of ``now`` that says the same as ``item``'s, laid out alike?"""
+    from foldin.changes import _note, note_layout
+
+    for ref in now.notes:
+        story = f"{ref.kind}:{ref.id}"
+        if ref.offset != offset or ref.kind != item.note.kind or story in old or story in used:
+            continue
+        note = _note(current, _details_of(current)[0], ref.kind, ref.id)
+        if note is not None and normalize(note.text)[0] == normalize(item.note.text)[0] and note_layout(note.xml) == note_layout(item.note.xml):
+            used.add(story)
+            return True
+    return False
+
+
 def _notes_of(view, para):
-    """Each footnote or endnote of ``para``, as its words and formatting, so that any change to one shows."""
+    """Each footnote or endnote of ``para``, as its words, formatting and layout, so that any change to one shows."""
+    from foldin.changes import note_layout
+
     out = []
     for ref in para.notes:
         story = view.stories.get(f"{ref.kind}:{ref.id}")
-        out.append(tuple((normalize(p.text)[0], tuple(map(tuple, p.formats))) for p in story.paras) if story else None)
+        note = next(story.paras[0].element(story).iterancestors(W + ref.kind), None) if story and story.paras else None
+        shape = note_layout(etree.tostring(note)) if note is not None else None
+        out.append((tuple((normalize(p.text)[0], tuple(map(tuple, p.formats))) for p in story.paras), shape) if story else None)
     return out
 
 
