@@ -90,7 +90,7 @@ def _identity(item):
         return ("no note", item.note_story)
     if isinstance(item, ParaDelete):
         return ("delete", item.story, item.para_key)
-    return ("insert", item.story, item.after_key, item.kind, item.before, normalize(item.text)[0], item.cells, item.nth)
+    return ("insert", item.story, item.after_key, item.kind, item.before, item.depth, normalize(item.text)[0], item.cells, item.nth)
 
 
 def _tell_apart(changesets):

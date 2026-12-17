@@ -164,10 +164,14 @@ def _paragraph(block, ids, links, extra=""):
     return f"<w:p>{ppr}{''.join(_part(p, ids, links) for p in block.parts)}{extra}</w:p>"
 
 
+def _cell(cell, ids, links):
+    """A cell's paragraphs: one, from words or a ``P``, or several from a list of them."""
+    return "".join(_paragraph(p if isinstance(p, P) else P(p), ids, links) for p in (cell if isinstance(cell, list) else [cell]))
+
+
 def _table(block, ids, links):
     rows = "".join(
-        "<w:tr>" + "".join(f'<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>{_paragraph(cell if isinstance(cell, P) else P(cell), ids, links)}</w:tc>'
-                           for cell in row) + "</w:tr>"
+        "<w:tr>" + "".join(f'<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>{_cell(cell, ids, links)}</w:tc>' for cell in row) + "</w:tr>"
         for row in block.rows)
     return f'<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr>{rows}</w:tbl>'
 

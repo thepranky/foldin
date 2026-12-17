@@ -391,8 +391,10 @@ def story_parts(archive):
                 if note.get(W + "type") not in {None, "normal"}:
                     continue  # separators
                 out.append((f"{kind}:{note.get(W + 'id')}", part, note))
+    linked = _linked_parts(archive)
     for kind in ("header", "footer"):
-        for part in sorted(n for n in names if re.fullmatch(rf"word/{kind}\d*\.xml", n)):
+        found = {n for n in names if re.fullmatch(rf"word/{kind}\d*\.xml", n)} | {p for p, k in linked.items() if k == kind and p in names}
+        for part in sorted(found):
             out.append((f"{kind}:{part}", part, _parse(archive, part)))
     for name, part, root in list(out):
         if not name.startswith(("footnote", "endnote")):  # Word has no text boxes in notes
@@ -488,6 +490,20 @@ def _read_docx(raw):
         elif local == "commentReference" and row.para_key is None:
             row.para_key, row.start, row.end = key, offset, offset
     return DocView(stories=stories, comments=sorted(comments.values(), key=lambda c: c.id), raw=raw)
+
+
+def _linked_parts(archive):
+    """The header and footer parts the document links to, whatever they are called: {part: "header" | "footer"}."""
+    rels = "word/_rels/document.xml.rels"
+    if rels not in archive.namelist():
+        return {}
+    out = {}
+    for rel in _parse(archive, rels):
+        kind = rel.get("Type", "").rsplit("/", 1)[-1]
+        target = rel.get("Target", "")
+        if kind in ("header", "footer") and rel.get("TargetMode") != "External":
+            out[posixpath.normpath(target.lstrip("/") if target.startswith("/") else "word/" + target)] = kind
+    return out
 
 
 def _slots(archive, stories):

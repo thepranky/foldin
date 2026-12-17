@@ -82,7 +82,7 @@ def _merge(args):
     return 1 if result.report["collisions"] or result.report["unplaced"] else 0
 
 
-def _row(item, paras):
+def _row(item, paras, copy_paras=None):
     """One change, as the words before and after and the paragraph it is in."""
     text = paras.get(getattr(item, "para_key", None) or getattr(item, "after_key", None), "")
     row = {"author": getattr(item, "author", None), "paragraph": text, "old": "", "new": ""}
@@ -103,21 +103,28 @@ def _row(item, paras):
         return {"kind": kind, **row, words: change.wording, **({"detail": change.detail} if change.detail else {})}
     if isinstance(item, Unsupported):
         return {"kind": item.description.lower(), **row, "words": item.wording, **({"detail": item.detail} if item.detail else {}), "can_be_merged": False}
-    on = item.new_words or text[item.start:item.end]
-    if getattr(item, "ends_in", None):  # a range over several clauses: all their words, a line between each
-        story, last = item.para_key.rsplit(":", 1)[0], int(item.ends_in[0].rsplit(":", 1)[1])
-        between = [paras.get(f"{story}:{n}", "") for n in range(int(item.para_key.rsplit(":", 1)[1]) + 1, last)]
-        on = "\n".join([text[item.start:], *between, paras.get(item.ends_in[0], "")[:item.ends_in[1]]])
+    ref = item.ref
+    if copy_paras and ref.para_key in copy_paras:  # the words it is on in the copy; over several clauses, a line between each
+        first = copy_paras[ref.para_key]
+        on = first[ref.start:ref.end]
+        if ref.end_key in copy_paras:
+            story, last = ref.para_key.rsplit(":", 1)[0], int(ref.end_key.rsplit(":", 1)[1])
+            between = [copy_paras.get(f"{story}:{n}", "") for n in range(int(ref.para_key.rsplit(":", 1)[1]) + 1, last)]
+            on = "\n".join([first[ref.start:], *between, copy_paras[ref.end_key][:ref.end_offset]])
+    else:
+        on = item.new_words or text[item.start:item.end]
     return {"kind": "reply" if item.parent_key else "comment", **row, "author": item.ref.author, "on": on, "new": item.ref.text}
 
 
 def _changes(args):
     base = _read(args.base.read_bytes(), args.base.name)
     author = args.author or args.copy.stem
-    found = changes_for(0, base, _read(args.copy.read_bytes(), args.copy.name), author=author, signed=args.signed)
+    copy = _read(args.copy.read_bytes(), args.copy.name)
+    found = changes_for(0, base, copy, author=author, signed=args.signed)
     paras = {p.key: p.text for story in base.stories.values() for p in story.paras}
+    copy_paras = {p.key: p.text for story in copy.stories.values() for p in story.paras}
     items = [*found.edits, *found.others, *found.comments, *found.unsupported]
-    rows = [_row(item, paras) for item in items]
+    rows = [_row(item, paras, copy_paras) for item in items]
     for item, row in zip(items, rows):
         row["author"] = row["author"] or author
         missing = missing_styles(item, base) if isinstance(item, ParaInsert) else []

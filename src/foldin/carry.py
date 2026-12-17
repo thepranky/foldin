@@ -681,6 +681,22 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                         more.remove(typed_row)
                         into.append(typed_row)
                 into.sort(key=lambda r: sequence[id(r)])
+    # New words several people put at one point are one wording too, in the order the copy has them.
+    def point(r):
+        return r[0].start if isinstance(r[0], Edit) and r[0].start == r[0].end and r[0].text else None
+
+    for (key, author), (_, rows) in list(by_para.items()):
+        for at in {point(r) for r in rows} - {None}:
+            others = [(k, a) for (k, a), (_, more) in by_para.items() if k == key and a != author and any(point(r) == at for r in more)]
+            if not others or not any(point(r) == at for r in rows):
+                continue
+            into = rows
+            for other in others:
+                more = by_para[other][1]
+                for r in [r for r in more if point(r) == at]:
+                    more.remove(r)
+                    into.append(r)
+            into.sort(key=lambda r: sequence[id(r)])
     for (key, author), (pairing, rows) in by_para.items():
         if rows:
             _carry_paragraph(out, pairing, rows, current, author)

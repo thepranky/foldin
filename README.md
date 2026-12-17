@@ -99,7 +99,7 @@ The same people wrote Foldin and the benchmark, and the agreements are generated
 
 - **It hasn't been tested in Microsoft Word itself.** The tests check the file's structure and open it in LibreOffice. Please report any file Word complains about.
 - `.docx` only, and no macros.
-- Comments that a copy resolved or deleted stay as they were. The report counts them (`comments_resolved`, `comments_removed`), and no comment is added to the document. The same goes for changes to nothing but spaces, tabs or line breaks (`spacing`).
+- Comments that a copy resolved or deleted stay as they were. The report counts them (`comments_resolved`, `comments_removed`), and no comment is added to the document. The same goes for changes to nothing but spaces, tabs or line breaks (`spacing`), and to nothing but the kind of quotation marks or hyphens (`typography`).
 - Images, equations, page setup, table columns, style definitions and new text boxes are reported, not carried. So is joining two clauses into one with Track Changes on. Joined without it, they come through as edits to the two clauses.
 - A style or list that the current version doesn't have is reported, not added: the words go in without it.
 - A clause moved with Track Changes goes in as a deletion and an insertion. If people move it to different places, it is in each of them, with a comment.

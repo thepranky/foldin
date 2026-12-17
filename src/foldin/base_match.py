@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 from foldin.changes import normalize, tokens
+from foldin.reading import W
 
 UNRELATED_BELOW = 0.5
 # Ambiguous when the copy's distances to the two closest versions differ by less
@@ -35,8 +36,18 @@ class BaseMatch:
 
 def _paragraphs(view, *, accepted=False):
     """The document's paragraphs, with its tracked changes rejected, or ``accepted``."""
-    return [normalize(p.text if accepted else p.original)[0] for story in _in_order(view) for p in story.paras
-            if not (accepted and getattr(p, "struck_out", False))]
+    out = []
+    for story in _in_order(view):
+        for p in story.paras:
+            # A clause or row added with tracking is not there with the changes rejected; one struck out, with them accepted.
+            if accepted and getattr(p, "struck_out", False) or not accepted and p.text and not p.original:
+                continue
+            row = next(p.element(story).iterancestors(W + "tr"), None) if hasattr(story, "elements") else None
+            mark = row.find(f"{W}trPr/{W}{'del' if accepted else 'ins'}") if row is not None else None
+            if mark is not None:
+                continue
+            out.append(normalize(p.text if accepted else p.original)[0])
+    return out
 
 
 def _in_order(view):
@@ -77,7 +88,8 @@ GROWN_FROM = 20  # words: fewer say too little
 
 
 def _grown_from(version, copy):
-    """Does the copy keep nearly all of the version, in order, with a lot added: a schedule appended, say?"""
+    """Does the copy keep nearly all of the version, in order, with a lot added: a schedule appended, say? (Or, the
+    other way round, a schedule taken out.)"""
     kept = _words(" ".join(version))
     return len(kept) >= GROWN_FROM and _matched(kept, _words(" ".join(copy)))[1] >= GROWN_KEEPS * len(kept)
 
@@ -90,6 +102,9 @@ def distance(a, b, *, ordered=False):
     for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b).get_opcodes():
         # Spaces are in every document, so they say nothing about whether this is a copy of it.
         ta, tb = _words(" ".join(a[i1:i2])), _words(" ".join(b[j1:j2]))
+        if tag == "replace" and i2 - i1 != j2 - j1:
+            # Paragraphs joined or split: their breaks differ too.
+            ta, tb = ta + ["\n"] * (i2 - i1), tb + ["\n"] * (j2 - j1)
         total += len(ta) + len(tb)
         if tag == "replace" and i2 - i1 == j2 - j1:
             # As many paragraphs on each side: each is most likely a rewrite of the other, compared exactly.
@@ -126,7 +141,7 @@ def match_base(copy, versions) -> BaseMatch:
     rows = [(v, d, s, distance(target, texts[v], ordered=True)[0] if sum(r[1] == d for r in rows) > 1 else 0) for v, d, s, _ in rows]
     rows.sort(key=lambda row: row[1:4:2])
     candidates = [(version_id, similarity) for version_id, _, similarity, _ in rows]
-    if not rows or rows[0][2] < UNRELATED_BELOW and not _grown_from(texts[rows[0][0]], target):
+    if not rows or rows[0][2] < UNRELATED_BELOW and not _grown_from(texts[rows[0][0]], target) and not _grown_from(target, texts[rows[0][0]]):
         return BaseMatch("unrelated", None, candidates)
     twins = [(v, s) for v, _, s, _ in rows[1:] if texts[v] == texts[rows[0][0]]]
     if twins:  # the closest version has the same words as another

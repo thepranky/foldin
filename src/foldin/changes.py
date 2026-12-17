@@ -833,16 +833,40 @@ def _slid(opcodes, a, b, doubtful=None):
     return [tuple(op) for op in ops if op[1] != op[2] or op[3] != op[4]]
 
 
-def _in_place(a, b):
-    """Opcodes pairing two lists of the same length line for line: "equal" where they agree, "replace" elsewhere."""
-    ops = []
-    for i, (x, y) in enumerate(zip(a, b)):
-        tag = "equal" if x == y else "replace"
-        if ops and ops[-1][0] == tag:
-            ops[-1][2] = ops[-1][4] = i + 1
+def _in_step(a, b, count_a, count_b):
+    """Opcodes for two lists that keep their shared lines in step, or None.
+
+    The lines on both sides pair in order; the rest, each found on one side only, fall in the gaps between them.
+    When every line that is not where the other side has it is on one side only, that is the best line-up there is,
+    found without comparing each of many repeated lines, such as a "Handling" row under each site, with all the
+    others. The gaps are paired up afterwards like any other.
+    """
+    ops, i, j = [], 0, 0
+    gap = None  # (i, j) where the current gap starts
+
+    def close():
+        if gap is not None and (gap[0] < i or gap[1] < j):
+            ops.append(("replace" if gap[0] < i and gap[1] < j else "delete" if gap[0] < i else "insert", gap[0], i, gap[1], j))
+
+    while i < len(a) or j < len(b):
+        if i < len(a) and j < len(b) and a[i] == b[j]:
+            close()
+            gap = None
+            if ops and ops[-1][0] == "equal":
+                ops[-1] = ("equal", ops[-1][1], i + 1, ops[-1][3], j + 1)
+            else:
+                ops.append(("equal", i, i + 1, j, j + 1))
+            i, j = i + 1, j + 1
+            continue
+        gap = gap or (i, j)
+        if i < len(a) and a[i] not in count_b:
+            i += 1
+        elif j < len(b) and b[j] not in count_a:
+            j += 1
         else:
-            ops.append([tag, i, i + 1, i, i + 1])
-    return [tuple(op) for op in ops]
+            return None  # a line on both sides is out of step
+    close()
+    return ops
 
 
 def _anchored(a, b):
@@ -852,10 +876,9 @@ def _anchored(a, b):
     added after, it lines up with itself, not with the line of the part before it.
     """
     count_a, count_b = Counter(a), Counter(b)
-    if len(a) == len(b) and all(x == y or x not in count_b and y not in count_a for x, y in zip(a, b)):
-        # Every line that differs where it stands is found nowhere on the other side: line for line is the best
-        # line-up there is, found without comparing each of many repeated lines with all the others.
-        return _in_place(a, b)
+    quick = _in_step(a, b, count_a, count_b)
+    if quick is not None:
+        return quick
     plain = SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
     at_b = {line: j for j, line in enumerate(b) if count_b[line] == 1}
     pairs = [(i, at_b[line]) for i, line in enumerate(a) if count_a[line] == 1 and line in at_b]
@@ -1077,7 +1100,10 @@ def _pair_edits(index, pairing, author, before, after):
             continue
         start, end = to_raw(pairing.ib, len(base.text), a1), to_raw(pairing.ib, len(base.text), a2)
         cs, ce = to_raw(pairing.ic, len(copy.text), b1), to_raw(pairing.ic, len(copy.text), b2)
-        spans = [s for s in copy.deleted if cs <= s.offset <= ce] or _whole(_struck_beside(copy, cs, ce), start, end)
+        # Not a deletion the base has pending already: it is no part of what the copy changed here.
+        pending = {(s.text, s.author) for s in getattr(base, "deleted", ())}
+        spans = [s for s in copy.deleted if cs <= s.offset <= ce and (s.text, s.author) not in pending] \
+            or _whole([s for s in _struck_beside(copy, cs, ce) if (s.text, s.author) not in pending], start, end)
         if not spans and cs == ce and (near := _struck_beside(copy, cs, ce)):
             # Struck out across a run of spaces, which the comparison reads as one: as long as they fit exactly there.
             moved = _where_struck(base.text, copy.text, start, end, cs, ce, near)
@@ -1095,7 +1121,7 @@ def _add_edits(edits, index, pairing, author, before, after, start, end, cs, ce,
     base, copy = pairing.base, pairing.copy
     start, end, cs, ce = _where_struck(base.text, copy.text, start, end, cs, ce, spans)
     if start == end and cs < ce and not spans:
-        start, end, cs, ce = _into_its_control(copy, start, cs, ce)
+        start, end, cs, ce = _into_its_control(copy, start, cs, ce, base)
     # A retyped phrase keeps some of its words, so the deletion may sit a few words away from the word that differs.
     # Text next to the gap that someone inserted with tracking shows who made the change.
     # Not an insertion the base has pending already: that person didn't touch these words now.
@@ -1128,14 +1154,32 @@ def _add_edits(edits, index, pairing, author, before, after, start, end, cs, ce,
             start = end
 
 
-def _into_its_control(copy, start, cs, ce):
-    """New words with a space at one end may be read a character either way, " flood" or "flood ": the way that has
-    them all in a content control of the copy is where they belong."""
-    text = copy.text
-    if _inline_control(copy, cs, ce) is None:
+def _into_its_control(copy, start, cs, ce, base=None):
+    """New words with a space at one end may be read a character either way, " flood" or "flood ": the way that has no
+    note number among them, starts and ends on characters somebody tracked, or has them all in a content control of
+    the copy, is where they belong."""
+    text, by = copy.text, copy.inserted_by
+
+    def tracked_ends(a, b):  # tracked words start and end on tracked characters
+        return by[a] is not None and by[b - 1] is not None
+
+    # A note number the paragraph had already is before the new words or after them, not among them; a new one may be.
+    kept = {(n.kind, n.id) for n in getattr(base, "notes", ())}
+
+    def clear_of_notes(a, b):
+        return not any(a < n.offset < b for n in copy.notes if (n.kind, n.id) in kept)
+
+    wants = [lambda a, b: _inline_control(copy, a, b) is not None]
+    if any(by[k] is not None for k in range(cs, ce)):
+        wants.insert(0, tracked_ends)
+    if not clear_of_notes(cs, ce):
+        wants.insert(0, clear_of_notes)
+    for want in wants:
+        if want(cs, ce):
+            break
         for d in (1, -1, 2, -2):
             fits = text[cs:cs + d] == text[ce:ce + d] if d > 0 else text[cs + d:cs] == text[ce + d:ce]
-            if 0 <= cs + d and ce + d <= len(text) and fits and _inline_control(copy, cs + d, ce + d) is not None:
+            if 0 <= cs + d and ce + d <= len(text) and fits and want(cs + d, ce + d):
                 return start + d, start + d, cs + d, ce + d
     return start, start, cs, ce
 
@@ -1424,7 +1468,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
     clashes = {c.para_key for c in copy.comments if ours(c, signed)}
     (base_package, before), (copy_package, after_details) = _details_of(base), _details_of(copy)
     base_lists, paired, waiting = Counter(), [], []
-    automatic = spacing = 0
+    automatic = spacing = typography = 0
     holders = [_note_holders(view) for view in (base, copy)]
     # A note whose reference was deleted with tracking is still in the file, but it is gone from the page.
     paired_stories = pair_stories(base, copy)
@@ -1601,6 +1645,8 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
                 found, skipped = _pair_edits(input, pairing, author, *looks)
                 automatic += skipped
                 spacing += nb == nc and len({"".join(QUOTES.get(ch, ch) for ch in text) for text in (b.text, c.text)}) > 1
+                # Curly quotes for straight ones, or a hyphen that does not break: read as the same words.
+                typography += nb == nc and len({" ".join(text.split()) for text in (b.text, c.text)}) > 1
                 if c.key in clashes:
                     found = _alternatives(found)
                 keep(found + _look_changes(input, pairing, *looks, author), c.text)
@@ -1616,7 +1662,9 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
                 if _all_automatic(b):
                     automatic += 1
                 else:
-                    deletion(name, b, step.author or removed.get(normalize(b.text)[0]))
+                    # Struck out in the copy: by whoever struck that one out, not another that says the same.
+                    who = copy_story.paras[struck[b.key]].mark_deleted_by if b.key in struck else removed.get(normalize(b.text)[0])
+                    deletion(name, b, step.author or who)
             elif step.action == "row_delete":
                 for para in b.paras:
                     deletion(name, para, step.author, b.paras[0].key)
@@ -1697,7 +1745,8 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
         report(name, key, change, wording)
     comments, removed_comments, resolved = _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed, report)
     return ChangeSet(input=input, edits=edits, comments=comments, unsupported=unsupported, others=others,
-                     ignored={"automatic_updates": automatic, "comments_removed": removed_comments, "comments_resolved": resolved, "spacing": spacing})
+                     ignored={"automatic_updates": automatic, "comments_removed": removed_comments, "comments_resolved": resolved, "spacing": spacing,
+                              "typography": typography})
 
 
 def _story_of(view, para):

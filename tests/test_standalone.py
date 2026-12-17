@@ -124,6 +124,30 @@ class CommandLineTests(TestCase):
         (row,) = [r for r in json.loads(out.getvalue())["changes"] if r["kind"] == "comment"]
         self.assertEqual(row["on"], "Seller shall insure all stock.\nBuyer bears")
 
+    def test_changes_quote_the_copys_words_under_a_comment(self):
+        from tests.fixtures import C, Comment, P, docx
+        from tests.test_final_review import cross_paragraph
+
+        (self.root / "terms.docx").write_bytes(docx(P("Seller shall insure all stock."), P("Buyer bears deductibles.")))
+        copy = cross_paragraph(docx(P(C(1, "Seller shall insure all goods.")), P(C(9, "Purchaser bears"), " deductibles."),
+                                    comments=[Comment(1, "Lee", "Confirm scope.")]))
+        (self.root / "lee.docx").write_bytes(copy)
+        out = io.StringIO()
+        with contextlib.chdir(self.root), contextlib.redirect_stdout(out):
+            main(["changes", "terms.docx", "lee.docx"])
+        (row,) = [r for r in json.loads(out.getvalue())["changes"] if r["kind"] == "comment"]
+        self.assertEqual(row["on"], "Seller shall insure all goods.\nPurchaser bears")
+
+    def test_changes_count_new_quotation_marks_alone(self):
+        from tests.fixtures import P, docx
+
+        (self.root / "terms.docx").write_bytes(docx(P('The term "Loss" excludes tax.'), P("Delivery requires pre-approval.")))
+        (self.root / "anne.docx").write_bytes(docx(P("The term \u201cLoss\u201d excludes tax."), P("Delivery requires pre\u2011approval.")))
+        out = io.StringIO()
+        with contextlib.chdir(self.root), contextlib.redirect_stdout(out):
+            main(["changes", "terms.docx", "anne.docx"])
+        self.assertEqual(json.loads(out.getvalue())["ignored"]["typography"], 2)
+
     def test_an_answer_about_an_unknown_file_is_refused(self):
         for answer in ("other.docx=v2.docx", "copy.docx=v9.docx", "copy.docx"):
             code, _, err = self.run_it("--base", answer)

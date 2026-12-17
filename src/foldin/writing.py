@@ -375,6 +375,24 @@ def _into_control(wrapper, control):
         element.getprevious().find(W + "sdtContent").append(element)
 
 
+def _out_of_control(wrapper):
+    """New words the copy has outside any content control, written at one end of a control within a line, go just
+    outside it at that end."""
+    element = wrapper
+    while element.getparent() is not None and element.getparent().tag != W + "sdtContent":
+        if element.getparent().tag == W + "p":
+            return  # not in a control
+        element = element.getparent()
+    content = element.getparent()
+    control = content.getparent() if content is not None else None
+    if control is None or control.tag != W + "sdt" or control.getparent() is None or control.getparent().tag == W + "body":
+        return
+    if element.getnext() is None:
+        control.addnext(element)
+    elif element.getprevious() is None:
+        control.addprevious(element)
+
+
 def _first_inside(element):
     """The first block inside a content control or custom XML that starts with ``element``, or None."""
     while element is not None and etree.QName(element).localname in {*BLOCK_WRAPPERS, "sdt"}:
@@ -392,9 +410,19 @@ def _shared_end(a, b):
     return n
 
 
-def _nearness(para_key, start, item):
-    """How far a comment is from where a reply is: another clause is furthest."""
-    return para_key != item.para_key, abs((start or 0) - item.start)
+def _reach(comment):
+    """Where a comment's range ends: (clause, offset)."""
+    if getattr(comment, "ends_in", None):
+        return comment.ends_in
+    if getattr(comment, "end_key", None):
+        return comment.end_key, comment.end_offset
+    return comment.para_key, comment.end
+
+
+def _nearness(para_key, start, item, reach=None):
+    """How far a comment is from where a reply is: another clause is furthest, then another start, then another end."""
+    ends = reach == _reach(item) if reach is not None else True
+    return para_key != item.para_key, abs((start or 0) - item.start), not ends
 
 
 class _Writer:
@@ -744,6 +772,8 @@ class _Writer:
                                    settings=edit.settings, link=edit.link, part=self.stories[edit.story].part, past_note=edit.past_note)
             if edit.control is not None:
                 _into_control(wrapper, edit.control)
+            elif edit.start == edit.end:
+                _out_of_control(wrapper)
             for offset, note in reversed(edit.notes):
                 self._note_within(wrapper, offset, note, edit)
 
@@ -1297,8 +1327,8 @@ class _Writer:
     def _parent_para_id(self, item):
         """The comment a reply belongs to, in the file already or written in this merge. Two places may hold the same
         comment, so the one where the reply is comes first."""
-        there = [(c.para_key, c.start, c) for c in self.view.comments if (c.author, normalize(c.text)[0]) == item.parent_key]
-        found = sorted([*self.written.get(item.parent_key, []), *there], key=lambda row: _nearness(row[0], row[1], item))
+        there = [(c.para_key, c.start, c, _reach(c)) for c in self.view.comments if (c.author, normalize(c.text)[0]) == item.parent_key]
+        found = sorted([*self.written.get(item.parent_key, []), *there], key=lambda row: _nearness(row[0], row[1], item, row[3]))
         if not found:
             return None
         found = found[0][2]
@@ -1322,7 +1352,7 @@ class _Writer:
         return para_id
 
     def add_comments(self, point_ops):
-        self.written = {}  # (author, words) -> [(clause, paraId)] of the comments this merge adds
+        self.written = {}  # (author, words) -> [(clause, start, paraId, end)] of the comments this merge adds
         self.on_new_words = []  # comments on words that are only there once the edits are written
         for item in sorted(self.plan.comments, key=lambda c: (c.input, c.ref.parent_id is not None, c.ref.id)):
             element = self._import_links(etree.fromstring(item.ref.element, parser=PARSER), item.ref.links, "word/comments.xml")
@@ -1332,7 +1362,7 @@ class _Writer:
                 # Its comment may have come in another copy, written here a moment ago, or be in the file already.
                 parent = self.new_comment_ids.get((item.input, item.ref.parent_id), (None, None))[1] or self._parent_para_id(item)
             comment_id, para_id = self._add_comment(element, parent_para_id=parent)
-            self.written.setdefault((item.ref.author, normalize(item.ref.text)[0]), []).append((item.para_key, item.start, para_id))
+            self.written.setdefault((item.ref.author, normalize(item.ref.text)[0]), []).append((item.para_key, item.start, para_id, _reach(item)))
             self.new_comment_ids[(item.input, item.ref.id)] = (comment_id, para_id)
             start, end, reference = self._markers(comment_id)
             if not item.para_key.startswith("body:"):
