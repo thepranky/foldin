@@ -108,7 +108,6 @@ The same people wrote Foldin and the benchmark, and the agreements are generated
 - In a clash, each wording goes in without its own links or footnotes. Those are reported.
 - A comment on a new clause sits at the end of the clause before it.
 - A comment moved to other words stays where it was, and the move is reported: Word can't track a comment's move.
-- In one copy, deletions by two people that touch each other go in under the first person's name.
 - If two earlier versions have the same words and differ only in links or formatting, Foldin asks which one a copy was made from.
 - A new clause placed first in the second of two adjacent content controls goes to the end of the first.
 

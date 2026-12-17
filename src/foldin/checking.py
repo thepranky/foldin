@@ -309,6 +309,12 @@ def failures(output_raw, plan, current_raw, copies=None, signed=SIGNED):
                 failed(item, "")
         elif isinstance(item, Edit):
             ok = item.start == item.end or output.deleted_by(item.para_key, item.author, item.start, item.end)
+            if not ok and sum(n for n, _, _ in item.struck) == item.end - item.start:
+                # Several people struck out next to each other: each part in its own name.
+                edges = [item.start]
+                for size, _, _ in item.struck:
+                    edges.append(edges[-1] + size)
+                ok = all(output.deleted_by(item.para_key, who, a, b) for (_, who, _), a, b in zip(item.struck, edges, edges[1:]))
             if ok and item.text:
                 ok = output.inserted(item.para_key, item.author, item.end if item.start != item.end else item.start, item.text)
             ok = ok and all(output.noted(NoteInsert(item.input, item.story, item.para_key, item.end, note, item.author, None)) for _, note in item.notes)

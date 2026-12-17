@@ -678,7 +678,13 @@ class _Writer:
     def apply_edit(self, edit):
         paragraph, after = _Paragraph(self.elements[edit.para_key]), None
         if edit.start != edit.end:
-            wrappers = self._delete(paragraph.runs_between(edit.start, edit.end), edit.author, edit.date)
+            # Several people struck out these words, each their own part, as long as nothing else changed them since.
+            pieces = edit.struck if sum(n for n, _, _ in edit.struck) == edit.end - edit.start else ((edit.end - edit.start, edit.author, edit.date),)
+            ends, at = [], edit.end
+            for size, who, when in reversed(pieces):
+                ends.append(self._delete(paragraph.runs_between(at - size, at), who, when))  # right to left, so places stay put
+                at -= size
+            wrappers = [w for found in reversed(ends) for w in found]
             after = wrappers[-1] if wrappers else None
         if edit.text:
             wrapper = self._insert(paragraph, edit.start, edit.text, edit.author, edit.date, self._source(edit.para_key, edit.start, edit.end), after=after,

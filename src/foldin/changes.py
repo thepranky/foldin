@@ -59,6 +59,8 @@ class Edit:
     notes: tuple = ()
     # New words that mix old and new ones: (words, the place in the current version they look like, settings that differ from it).
     parts: tuple = ()
+    # Words several people struck out next to each other, left to right: (how many characters, who, when).
+    struck: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -826,13 +828,13 @@ def _pair_edits(index, pairing, author, before, after):
         deleter = (spans[0].author, spans[0].date, "tracked") if spans else (beside[0], None, "tracked") if beside else (author, None, "untracked")
         segments = _segments(_filled(copy.inserted_by[cs:ce], copy.text[cs:ce]), author)
         if not segments:
-            edits.append(Edit(index, base.story, base.key, start, end, "", deleter[0], deleter[1], deleter[2]))
+            edits.append(Edit(index, base.story, base.key, start, end, "", deleter[0], deleter[1], deleter[2], struck=_struck_by(base.text, start, end, spans)))
             continue
         # A footnote number at this place: do the new words follow it in the copy?
         past_note = start == end and any(cs - 1 <= n.offset <= cs for n in copy.notes)
         first = segments[0]
         if start != end and first[2] != deleter[0]:
-            edits.append(Edit(index, base.story, base.key, start, end, "", deleter[0], deleter[1], deleter[2]))
+            edits.append(Edit(index, base.story, base.key, start, end, "", deleter[0], deleter[1], deleter[2], struck=_struck_by(base.text, start, end, spans)))
             start = end
         for s, e, name, tracked in segments:
             for s2, e2 in _same_look(copy, after, cs + s, cs + e):
@@ -859,6 +861,28 @@ def _struck_beside(copy, start, end):
     while end < len(copy.text) and copy.text[end].isspace():
         end += 1
     return [s for s in copy.deleted if start <= s.offset <= end]
+
+
+# How far the comparison may have shifted a deletion from what people struck out: the spaces at either end.
+SHIFT = 8
+
+
+def _struck_by(text, start, end, spans):
+    """Who struck out which part of text[start:end], when several people did and their struck-out words make up
+    exactly this deletion: (how many characters, who, when), left to right. The deletion itself stays one change."""
+    joined = "".join(s.text for s in spans)
+    if len({s.author for s in spans}) < 2 or len(joined) != end - start:
+        return ()
+    left = text[:start] + text[end:]
+    for at in range(max(0, start - SHIFT), min(len(text) - len(joined), start + SHIFT) + 1):
+        if text[at:at + len(joined)] == joined and text[:at] + text[at + len(joined):] == left:
+            cuts, position = [], at
+            for span in spans[:-1]:
+                position += len(span.text)
+                cuts.append(min(max(position, start), end))
+            edges = [start, *cuts, end]
+            return tuple((b - a, s.author, s.date) for a, b, s in zip(edges, edges[1:], spans))
+    return ()
 
 
 def _same_look(copy, looks, start, end):

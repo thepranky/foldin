@@ -232,5 +232,15 @@ class Deleters(unittest.TestCase):
         self.assertEqual([a for a, _ in self.struck("Pay within ", Del("thirty days ", "Bob"), "of the invoice.")], ["Bob"])
 
 
+    def test_two_people_deleting_next_to_each_other_keep_their_own_names(self):
+        struck = self.struck("Pay within ", Del("thirty ", "Bob"), Del("days ", "Cyd"), "of the invoice.")
+        self.assertEqual([(who, words.strip()) for who, words in struck], [("Bob", "thirty"), ("Cyd", "days")])
+
+    def test_an_agreed_deletion_by_two_people_is_still_already_made(self):
+        result = merge(self.BASE, docx(P("Pay within ", Del("thirty ", "Bob"), Del("days ", "Cyd"), "of the invoice.")),
+                       current=docx(P("Pay within of the invoice.")))
+        self.assertEqual(rows(result), [("clean", 0, 1)])
+
+
 if __name__ == "__main__":
     unittest.main()
