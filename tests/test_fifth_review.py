@@ -6,8 +6,8 @@ from zipfile import ZipFile
 from lxml import etree
 
 from foldin.reading import W
-from tests.fixtures import Del, P, T, docx
-from tests.test_carry import settle
+from tests.fixtures import C, Comment, Del, P, T, docx
+from tests.test_carry import rewrite, run, settle
 from tests.test_fourth_review import BASE, D, F, H, merge, rows, xml
 
 TABLE = [["Price", "Limit"]]
@@ -240,6 +240,82 @@ class Deleters(unittest.TestCase):
         result = merge(self.BASE, docx(P("Pay within ", Del("thirty ", "Bob"), Del("days ", "Cyd"), "of the invoice.")),
                        current=docx(P("Pay within of the invoice.")))
         self.assertEqual(rows(result), [("clean", 0, 1)])
+
+
+
+def reject(data, name):
+    """The document with one person's changes rejected and everybody else's accepted."""
+    root = xml(data)
+    for mark in list(root.iter(W + "ins")):
+        if mark.get(W + "author") == name:
+            mark.getparent().remove(mark)
+    for mark in list(root.iter(W + "del")):
+        if mark.get(W + "author") == name and mark.getparent().tag != W + "rPr":
+            for text in mark.iter(W + "delText"):
+                text.tag = W + "t"
+            mark.tag = W + "ins"
+    return ["".join(t.text or "" for t in p.iter(W + "t")) for p in settle(root, True).iter(W + "p")]
+
+
+class SecondLook(unittest.TestCase):
+    """What a second reviewer found in these changes."""
+
+    CLAUSES = [f"The {w} party shall give notice of any claim within the agreed period." for w in ("first", "second", "third")]
+
+    def test_one_more_clause_among_shared_ones_in_the_same_order_is_no_clash(self):
+        x, y, z = (P(c) for c in self.CLAUSES)
+        for anne, ben in [((x,), (z, x)), ((y, z), (x, y, z)), ((x, y), (x, z, y)), ((z, x), (x,))]:
+            with self.subTest(anne=len(anne), ben=len(ben)):
+                result = merge(docx(H, A, B), docx(H, A, *anne, B), docx(H, A, *ben, B))
+                self.assertEqual(result.report["collisions"], [])
+
+    def test_rejecting_one_deleter_leaves_the_words_spaced(self):
+        result = merge(docx(H, P("The Seller shall promptly and fully deliver the Goods.")),
+                       docx(H, P("The Seller shall ", Del("promptly ", "Dan"), Del("and fully ", "Eve"), "deliver the Goods.")))
+        self.assertEqual(reject(result.docx, "Eve")[1], "The Seller shall and fully deliver the Goods.")
+        self.assertEqual(reject(result.docx, "Dan")[1], "The Seller shall promptly deliver the Goods.")
+
+    def test_a_deletion_another_person_also_made_is_in_both_names(self):
+        result = merge(docx(H, P("The Seller shall deliver the Goods promptly and fully.")),
+                       docx(H, P("The Seller shall deliver the Goods", Del(" promptly", "Dan"), Del(" and fully", "Eve"), ".")),
+                       docx(H, P("The Seller shall deliver the Goods.")))
+        self.assertTrue(all("Ben" in mark.get(W + "author") for mark in xml(result.docx).iter(W + "del")))
+
+    def test_an_untracked_deletion_beside_a_tracked_one_is_not_in_the_tracked_name(self):
+        result = merge(docx(H, P("The Seller shall promptly and fully deliver the Goods.")),
+                       docx(H, P("The Seller shall ", Del("and fully ", "Dan"), "deliver the Goods.")))
+        self.assertNotIn("Dan", {mark.get(W + "author") for mark in xml(result.docx).iter(W + "del")})
+
+    def test_a_struck_out_row_does_not_make_a_shared_new_table_a_different_one(self):
+        clause = P("The Seller shall deliver the Goods within thirty days of the order.")
+        plain = docx(H, clause, T([["Item", "Fee"], ["Set-up", "100"]]))
+        struck = docx(H, clause, T([["Item", "Fee"], ["Set-up", "100"], [Del("Extra", "Ben"), Del("50", "Ben")]]))
+        struck = rewrite(struck, D, '<w:tr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p><w:del',
+                         '<w:tr><w:trPr><w:del w:id="990" w:author="Ben" w:date="2026-11-01T00:00:00Z"/></w:trPr>'
+                         '<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p><w:del')
+        result = merge(docx(H, clause), plain, struck)
+        self.assertEqual(result.report["collisions"], [])
+        self.assertEqual(accepted(result).count("Set-up"), 1)
+
+    def test_the_same_bold_written_for_one_script_or_both_is_one_change(self):
+        def bold(props):
+            return docx(H, P("The price is ", run("one hundred pounds", props), " payable now."))
+
+        for first, second in [("<w:b/><w:bCs/>", "<w:b/>"), ("<w:b/>", "<w:b/><w:bCs/>")]:
+            with self.subTest(first=first):
+                result = merge(bold(""), bold(first), bold(second))
+                self.assertEqual(rows(result), [("clean", 1, 0), ("clean", 0, 1)])
+
+    def test_a_comment_on_the_same_words_in_a_rewritten_clause_has_not_moved(self):
+        note = [Comment(1, "Zed", "Check this figure.")]
+        result = merge(docx(H, P("The Buyer shall pay the price within ", C(1, "thirty days"), " of delivery of the Goods to the Buyer."), comments=note),
+                       docx(H, P("Payment is due ", C(1, "thirty days"), " after the Goods arrive."), comments=note))
+        self.assertEqual(result.report["unplaced"], [])
+
+    def test_two_new_first_rows_the_current_version_has_too_go_in_once(self):
+        result = merge(first_row(), first_row(["Item", "Charge"], ["Note", "0"]), current=first_row(["Item", "Charge"], ["Note", "0"]))
+        self.assertEqual(rows(result), [("clean", 0, 2)])
+        self.assertEqual(accepted(result).count("Note"), 1)
 
 
 if __name__ == "__main__":

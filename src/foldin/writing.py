@@ -679,7 +679,9 @@ class _Writer:
         paragraph, after = _Paragraph(self.elements[edit.para_key]), None
         if edit.start != edit.end:
             # Several people struck out these words, each their own part, as long as nothing else changed them since.
-            pieces = edit.struck if sum(n for n, _, _ in edit.struck) == edit.end - edit.start else ((edit.end - edit.start, edit.author, edit.date),)
+            # Not when others made the same deletion: then it is in all their names.
+            alone = len(self.plan.made_by(edit)) == 1
+            pieces = edit.struck if alone and sum(n for n, _, _ in edit.struck) == edit.end - edit.start else ((edit.end - edit.start, edit.author, edit.date),)
             ends, at = [], edit.end
             for size, who, when in reversed(pieces):
                 ends.append(self._delete(paragraph.runs_between(at - size, at), who, when))  # right to left, so places stay put

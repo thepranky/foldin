@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
-from collections import Counter
 from dataclasses import dataclass, field, replace
 
 from foldin.changes import (
@@ -64,13 +63,23 @@ class MergePlan:
         return {item.input} | self.shared.get(_identity(item), set())
 
 
+# A setting Word writes beside another, for other scripts: the same when it says the same as the setting it goes with.
+TWINS = {"bCs": "b", "iCs": "i", "szCs": "sz", "rFonts/hAnsi": "rFonts/ascii", "rFonts/hAnsiTheme": "rFonts/asciiTheme"}
+
+
+def _looks(settings):
+    """Formatting as people see it: bold set for both scripts is the same bold as bold set for one."""
+    new = {s.name: s.new for s in settings}
+    return tuple((name, value) for name, value in new.items() if not (name in TWINS and new.get(TWINS[name], None) == value))
+
+
 def _identity(item):
     if isinstance(item, Edit) and item.relink:
         return ("link", item.story, item.para_key, item.start, item.end, item.link)
     if isinstance(item, Edit):
         return ("edit", item.story, item.para_key, item.start, item.end, normalize(item.text)[0])
     if isinstance(item, Format):
-        return ("format", item.story, item.para_key, item.start, item.end, tuple((s.name, s.new) for s in item.settings))
+        return ("format", item.story, item.para_key, item.start, item.end, _looks(item.settings))
     if isinstance(item, Layout):
         return ("layout", item.story, item.para_key, tuple((s.name, s.new) for s in item.settings))
     if isinstance(item, NoteInsert):
@@ -90,8 +99,8 @@ def _tell_apart(changesets):
     are another proposal. A short line, such as "[Reserved]", is the same one only
     under the same new line, or when it carries the same person's name.
     """
-    kept = {}  # what it says and where -> [(number, author, the line above, its rank in the gap)]
-    ranks = Counter()  # gap -> how many lines it has
+    kept = {}  # what it says and where -> [(number, author, the line above, its place among the gap's lines)]
+    places = {}  # gap -> the places its lines have, which order them as everybody put them
     for changes in changesets:
         used, above, reached = set(), {}, {}
         for position, item in enumerate(changes.edits):
@@ -105,9 +114,13 @@ def _tell_apart(changesets):
             found = next(((n, rank) for n, who, under, rank in rows
                           if (same, n) not in used and (long and rank > last or who == item.author or under == over)), None)
             if found is None:
-                found = (len(rows), ranks[gap])
-                rows.append((found[0], item.author, over, found[1]))
-                ranks[gap] += 1
+                # A line only this person has goes after the last line they share and before the next one.
+                taken = places.setdefault(gap, [])
+                later = min((p for p in taken if p > last), default=None)
+                place = (last + later) / 2 if later is not None else max(taken, default=last) + 1
+                taken.append(place)
+                found = (len(rows), place)
+                rows.append((found[0], item.author, over, place))
             nth, rank = found
             used.add((same, nth))
             above[gap] = (*same, nth)

@@ -200,12 +200,11 @@ def _carry_paragraph(out, pairing, rows, current):
         out.edits.append(replace(item, para_key=now.key, start=start, end=end))
 
 
-def _leading(item, after, added, current):
+def _leading(item, after, added, new, current):
     """For a clause put first in a table, cell or document: the gap the current version's new blocks before the same
     paragraph are filed under, and those of them that sit right before it, in the same table or cell."""
     target = next(p for p in current.stories[item.story].paras if p.key == after)
     story = current.stories[item.story]
-    new = {p.key for rows in added.values() for b in rows for p in _paras_of(b)}
     at = target.index - 1
     while at >= 0 and story.paras[at].key in new:
         at -= 1
@@ -480,6 +479,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                     changes.ignored)
     _carry_others(out, changes, pairings, names, base, current)
     lost, by_para, reached, gone, fresh = {}, {}, {}, [], []
+    new_keys = {p.key for rows in added.values() for b in rows for p in _paras_of(b)}  # all the current version added, before any is matched
     for item in changes.edits:
         if isinstance(item, ParaInsert) and item.story not in names:
             out.unplaced.append(Unplaced(changes.input, item.author, item.story, None, item.text, "paragraph removed since"))
@@ -495,7 +495,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             leading = None
             if item.before and after is not None:
                 # First in a table, a cell or the document: what the current version put first there is beside it.
-                gap, leading = _leading(item, after, added, current)
+                gap, leading = _leading(item, after, added, new_keys, current)
             # What this person wrote after a clause that the current version has too stays after it.
             item = replace(item, after_key=after if item.before else reached.get(gap, after))
             same = _already_there(item, added.get(gap, []) if leading is None else leading, current, gap[1] if item.before else item.after_key)

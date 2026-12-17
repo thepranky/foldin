@@ -506,7 +506,7 @@ def _shape(node, words):
         return ("table", tuple(s for row in _inside(node, [W + "tr"]) if (s := _shape(row, words)) is not None))
     if tag == "tr":
         cells = tuple(_shape(cell, words) for cell in _inside(node, [W + "tc"]))
-        if not any(cells):
+        if not any(cell[3] for cell in cells):
             return None  # a row that isn't there: struck out, or never read
         return ("row", _setting(node, "trPr", "gridBefore"), _setting(node, "trPr", "gridAfter"), cells)
     if tag == "tc":
@@ -821,7 +821,7 @@ def _pair_edits(index, pairing, author, before, after):
             continue
         start, end = to_raw(pairing.ib, len(base.text), a1), to_raw(pairing.ib, len(base.text), a2)
         cs, ce = to_raw(pairing.ic, len(copy.text), b1), to_raw(pairing.ic, len(copy.text), b2)
-        spans = [s for s in copy.deleted if cs <= s.offset <= ce] or _struck_beside(copy, cs, ce)
+        spans = [s for s in copy.deleted if cs <= s.offset <= ce] or _whole(_struck_beside(copy, cs, ce), start, end)
         # A retyped phrase keeps some of its words, so the deletion may sit a few words away from the word that differs.
         # Text next to the gap that someone inserted with tracking shows who made the change.
         beside = [a for a in copy.inserted_by[max(0, cs - 1):ce + 1] if a is not None]
@@ -863,6 +863,11 @@ def _struck_beside(copy, start, end):
     return [s for s in copy.deleted if start <= s.offset <= end]
 
 
+def _whole(spans, start, end):
+    """Tracked deletions that make up all of base[start:end], so their names can stand for all of it."""
+    return spans if len("".join(s.text for s in spans)) == end - start else []
+
+
 # How far the comparison may have shifted a deletion from what people struck out: the spaces at either end.
 SHIFT = 8
 
@@ -879,7 +884,7 @@ def _struck_by(text, start, end, spans):
             cuts, position = [], at
             for span in spans[:-1]:
                 position += len(span.text)
-                cuts.append(min(max(position, start), end))
+                cuts.append(position - at + start)  # the same place in the deletion as the comparison placed it
             edges = [start, *cuts, end]
             return tuple((b - a, s.author, s.date) for a, b, s in zip(edges, edges[1:], spans))
     return ()
@@ -1353,10 +1358,21 @@ def _same_anchor(old, new, pairing):
         return old.para_key is None and new.para_key is None
     if old.para_key != pairing.base.key:
         return False
+    if normalize(pairing.base.text[old.start:old.end])[0] == normalize(pairing.copy.text[new.start:new.end])[0] and pairing.base.text[old.start:old.end].strip():
+        return True  # the same words, in a clause rewritten around them
     start = pairing.base_position(new.start)
     end = pairing.base_position(new.end, end=True)
     text = pairing.base.text
     return not (text[min(start, old.start):max(start, old.start)].strip() or text[min(end, old.end):max(end, old.end)].strip())
+
+
+def _stayed(old, new, base_paras, copy_paras, pairings):
+    """On the same words, in a clause so rewritten that it no longer pairs with another: the comment didn't move."""
+    was, now = base_paras.get(old.para_key), copy_paras.get(new.para_key)
+    if was is None or now is None or new.para_key in pairings:
+        return False
+    words = normalize(was.text[old.start:old.end])[0]
+    return bool(words.strip()) and words == normalize(now.text[new.start:new.end])[0] and old.para_key not in {p.base.key for p in pairings.values()}
 
 
 def _existing_comments(base, copy, pairings):
@@ -1403,7 +1419,7 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
         if comment.id in existing:
             # Word cannot track a change of anchor. Keep the original thread
             # intact and show the requested destination in the review note.
-            if comment.id in moved and not ours(comment, signed):
+            if comment.id in moved and not ours(comment, signed) and not _stayed(moved[comment.id], comment, base_paras, copy_paras, pairings):
                 old = base_paras.get(moved[comment.id].para_key)
                 new = copy_paras.get(comment.para_key)
                 detail = "anchor removed"
