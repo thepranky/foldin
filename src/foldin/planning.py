@@ -338,7 +338,8 @@ def _with_shared(collision, twins, text):
             lost.extend(differences(same, item) if same is not None else ())
     out = [replace(m, author=joined_names(people)) for people, theirs in sides.values() for m in theirs]
     names = [who for people, _ in sides.values() for who in people]
-    return replace(collision, members=sorted(out, key=lambda m: m.input), people=tuple(dict.fromkeys(names))), lost
+    return replace(collision, members=sorted(out, key=lambda m: m.input), people=tuple(dict.fromkeys(names)),
+                   inputs=tuple(sorted({m.input for m in members}))), lost
 
 
 def _keep_rows(changesets, depth_of):
@@ -509,9 +510,10 @@ def plan(current, changesets, inputs) -> MergePlan:
         whose = {i: frozenset([i.input, *(t.input for t in twins.get(_identity(i), []))]) for i in said}
         # A line that everybody here added competes with nothing either.
         apart = [who for who in whose.values() if who != frozenset().union(*whose.values())]
-        if len(frozenset().union(*apart)) > 1 or any(i.noted for i in said) and len({i.author for i in said}) > 1:
+        beside = any(i.beside for i in said)  # the current version added other wording here
+        if len(frozenset().union(*apart)) > 1 or any(i.noted for i in said) and len({i.author for i in said}) > 1 or beside:
             people = tuple(dict.fromkeys(who for i in items if i.text.strip() for who in [i.author, *(t.author for t in twins.get(_identity(i), []))]))
-            found.append(Collision(story, after, 0, 0, sorted(map(together, items), key=lambda m: m.input), False, people))
+            found.append(Collision(story, after, 0, 0, sorted(map(together, items), key=lambda m: m.input), beside, people))
         else:
             placed.extend(items)
         unplaced.extend(u for i in items for t in twins.get(_identity(i), []) for u in differences(i, t))

@@ -70,6 +70,9 @@ W14_NS = W14[1:-1]
 W15_NS = W15[1:-1]
 MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 REVISIONS = {W + "ins", W + "del", W + "moveTo", W + "moveFrom"}
+# Tracked changes, each with a number of its own.
+NUMBERED_CHANGES = [*REVISIONS, *(W + t for t in ("rPrChange", "pPrChange", "sectPrChange", "tblPrChange", "trPrChange", "tcPrChange",
+                                                  "tblGridChange", "tblPrExChange", "numberingChange", "cellIns", "cellDel", "cellMerge"))]
 # Elements whose children are paragraphs and tables.
 CONTAINERS = {W + t for t in ("body", "tc", "footnote", "endnote", "hdr", "ftr", "txbxContent", *BLOCK_WRAPPERS)}
 # The marks around words moved with tracking.
@@ -332,6 +335,16 @@ class _Paragraph:
         index = 1 if len(self.p) and self.p[0].tag == W + "pPr" else 0
         for element in reversed(elements):
             self.p.insert(index, element)
+
+BY = "{urn:foldin}by"  # who inserted a run, while a new paragraph is copied
+
+
+def _remember_inserters(element):
+    """Words someone inserted with tracking in the copy stay theirs when the paragraph goes in as new."""
+    for mark in element.iter(W + "ins"):
+        if mark.get(W + "author"):
+            for run in mark.iter(W + "r"):
+                run.set(BY, mark.get(W + "author"))
 
 
 class _Writer:
@@ -948,7 +961,8 @@ class _Writer:
             and not any(n.tag in kept for n in element.iter())
 
     def _as_inserted(self, element, author):
-        """Mark a copied paragraph as new, with everything in it."""
+        """Mark a copied paragraph as new, with everything in it. Words someone inserted with tracking in the copy stay theirs."""
+        _remember_inserters(element)
         self._plain(element, self.owners)
         if element.find(W + "pPr") is None:
             element.insert(0, etree.Element(W + "pPr"))
@@ -960,9 +974,11 @@ class _Writer:
 
     def _track_runs(self, paragraph, author):
         for run in list(paragraph.iter(W + "r")):
+            who = run.attrib.pop(BY, None)
             if run.getparent().tag in REVISIONS:
                 continue
-            wrapper = self._revision("ins", author)
+            # A clause several people added is in all their names, whoever of them used tracking.
+            wrapper = self._revision("ins", who if who and sharers(author, [who]) is None else author)
             run.addprevious(wrapper)
             wrapper.append(run)
 
@@ -1035,6 +1051,7 @@ class _Writer:
 
     def _clean_inserted(self, element, item):
         """A copy's paragraph, row or table, ready to insert: its own revisions accepted, its links and footnotes brought along."""
+        _remember_inserters(element)
         self._plain(element, targets=self._targets(element))
         self._import_links(element, dict(item.links), self.stories[item.story].part)
         known = {(n.kind, n.id) for n in item.notes}
@@ -1046,6 +1063,8 @@ class _Writer:
             if numbering is not None and not self._has_numbering(numbering.get(W + "val")):
                 properties = paragraph.find(W + "pPr")
                 properties.remove(properties.find(W + "numPr"))
+            for name in (f"{{{W14_NS}}}paraId", f"{{{W14_NS}}}textId"):
+                paragraph.attrib.pop(name, None)  # these belong to the copy, where another person's new paragraph may have them too
             self._track_runs(paragraph, item.author)
             self._mark_paragraph(paragraph, "ins", item.author)
         for row in [element] if element.tag == W + "tr" else list(element.iter(W + "tr")):
@@ -1128,7 +1147,12 @@ class _Writer:
             said = [i for i in items if i.text.strip()]
             names = {i.author for i in said}
             people = [a for a in collision.people if a in names or any(sharers(n, [a]) is not None for n in names)]
-            lines = collision_note([i.author for i in said], [i.text for i in said], added=True, people=people)
+            beside = next((i.beside for i in said if i.beside), "")
+            lines = collision_note([i.author for i in said], [i.text for i in said], added=True, people=people, current_text=beside or None)
+            if beside:
+                many = len(said) > 1
+                lines[0] = (f"The current version added other wording here since {joined_names(people)} saw it. "
+                            + ("Accept the new wording that works with it and reject the rest." if many else "Accept the new wording if it works with it, or reject it."))
             self.plan.notes[id(collision)] = lines
             if story != "body":
                 self.plan.notes[id(collision)] = self._note_beside(lines, story)
@@ -1243,13 +1267,14 @@ class _Writer:
                 twins[position][:] = [deepcopy(c) for c in content]
 
     def renumber_split_changes(self):
-        """Splitting a run copies its formatting change. Give each copy its own number."""
+        """Splitting a run copies its formatting change, and a file may already repeat a number. Give each its own."""
         seen = set()
         for tree in self.trees.values():
-            for node in tree.getroot().iter(W + "rPrChange", W + "pPrChange"):
+            for node in tree.getroot().iter(*NUMBERED_CHANGES):
                 number = node.get(W + "id")
-                if number in seen and number in self.owners:
-                    self.owners[str(self.next_revision)] = self.owners[number]
+                if number in seen:
+                    if number in self.owners:
+                        self.owners[str(self.next_revision)] = self.owners[number]
                     node.set(W + "id", str(self.next_revision))
                     self.next_revision += 1
                 seen.add(number)
@@ -1287,7 +1312,7 @@ class _Writer:
 
     def _with_content_types(self, new_parts):
         root = etree.fromstring(self.archive.read("[Content_Types].xml"), parser=PARSER)
-        namespace = root.nsmap[None]
+        namespace = etree.QName(root).namespace
         existing = {node.get("PartName") for node in root}
         for part, _, _, content in new_parts:
             if "/" + part not in existing:

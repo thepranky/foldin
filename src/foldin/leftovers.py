@@ -309,7 +309,7 @@ def _details(paragraph, package, part):
             level_layout = package.level_layout(number, level.get(W + "val") if level is not None else "0")
             # Word shares counters between lists of one abstract list, so that is the list's identity.
             list_id = package.nums.get(number, (None, None))[0]
-    fields = tuple(" ".join(dict.fromkeys(code.split())) for code in "".join(instructions).split("\0") if code.strip())
+    fields = tuple(" ".join(code.split()) for code in "".join(instructions).split("\0") if code.strip())
     return Details(
         layout=_own_layout(properties, package, level_layout) or ((), ()),
         numbering=numbering, list_id=list_id, links=tuple(found.links), fields=fields, objects=tuple(found.objects),

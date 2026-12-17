@@ -20,7 +20,7 @@ You send a Word document to six people. Six marked-up copies come back. Foldin f
 Python 3.12 or later.
 
 ```
-pip install git+https://github.com/thepranky/foldin
+pip install foldin
 ```
 
 ```
@@ -107,6 +107,9 @@ The same people wrote Foldin and the benchmark, and the agreements are generated
 - If a copy and the current version both moved clauses, a new clause beside one of them may land on its other side.
 - In a clash, each wording goes in without its own links or footnotes. Those are reported.
 - A comment on a new clause sits at the end of the clause before it.
+- A comment moved to other words stays where it was, and a link inside a new comment becomes plain text.
+- Formatting changed only for Arabic, Hebrew or East Asian text, such as its own bold or font, is not noticed.
+- If two people add the same new clauses in a different order, the first person's order is used.
 - A new clause placed first in the second of two adjacent content controls goes to the end of the first.
 
 Read the merged document before you rely on it.

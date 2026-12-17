@@ -56,15 +56,18 @@ def distance(a, b):
 
 def match_base(copy, versions) -> BaseMatch:
     target = _paragraphs(copy)
-    rows = []
+    rows, same = [], []
     texts = {}
     for version_id, version in versions:
         paragraphs = _paragraphs(version)
         texts[version_id] = paragraphs
         if paragraphs == target:
-            return BaseMatch("match", version_id, [(version_id, 1.0)])
+            same.append((version_id, 1.0))
+            continue
         differ, total = distance(target, paragraphs)
         rows.append((version_id, differ, round(1 - differ / total, 4) if total else 0.0))
+    if same:  # several versions may have these words and differ only in links or formatting
+        return BaseMatch("match", same[0][0], same)
     rows.sort(key=lambda row: row[1])
     candidates = [(version_id, similarity) for version_id, _, similarity in rows]
     if not rows or rows[0][2] < UNRELATED_BELOW:

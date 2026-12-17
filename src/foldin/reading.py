@@ -380,7 +380,7 @@ def story_parts(archive):
         if part in names:
             root = _parse(archive, part)
             for note in root.iter(W + kind):
-                if note.get(W + "type"):
+                if note.get(W + "type") not in {None, "normal"}:
                     continue  # separators
                 out.append((f"{kind}:{note.get(W + 'id')}", part, note))
     for kind in ("header", "footer"):

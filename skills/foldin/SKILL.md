@@ -11,7 +11,7 @@ compatibility: Needs a shell and Python 3.12 or later. Installing needs access t
 
 ## Before you start
 
-Run `foldin --version`. If it is missing, ask before installing: `pip install git+https://github.com/thepranky/foldin`.
+Run `foldin --version`. If it is missing, ask before installing: `pip install foldin`.
 
 Work out, from the files or by asking:
 

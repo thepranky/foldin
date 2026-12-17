@@ -315,8 +315,32 @@ def _carry_others(out, changes, pairings, names, base, current):
             _carry_layout(out, item, pairing, base, current)
         elif isinstance(item, NoteInsert):
             out.others.append(replace(item, story=pairing.base.story, para_key=pairing.base.key, offset=pairing.base_position(item.offset, end=True)))
+        elif _note_words(base, item.note_story) != _note_words(current, names[item.note_story]):
+            out.unplaced.append(replace(unplaced_change(item), story=pairing.base.story, para_key=pairing.base.key,
+                                        detail="the current version has changed this note since"))
         else:
             out.others.append(replace(item, story=pairing.base.story, para_key=pairing.base.key, note_story=names[item.note_story]))
+
+
+def _note_words(view, story):
+    return [normalize(p.text)[0] for p in view.stories[story].paras] if story in view.stories else None
+
+
+def _rival_clauses(out, fresh, added, base_paras, current):
+    """New wording where the current version put other new wording: a clash, as it would be between two copies."""
+    old = {normalize(p.text)[0] for p in base_paras.values()}
+    waiting = {id(i) for i in out.edits}
+    for item, gap in fresh:
+        if not item.text.strip() or id(item) not in waiting:
+            continue  # a blank line clashes with nothing, and a moved clause is settled already
+        for block in added.get(gap, []):
+            paras = _paras_of(block)
+            element = paras[0].element(current.stories[paras[0].story]) if block is paras[0] else block.element
+            kind = {"p": "para", "tr": "row", "tbl": "table"}[etree.QName(element).localname]
+            if kind == item.kind and any(p.text.strip() for p in paras) and not all(normalize(p.text)[0] in old for p in paras):
+                beside = " | ".join(p.text for p in paras if p.text.strip())
+                out.edits[:] = [replace(i, beside=beside) if i is item else i for i in out.edits]
+                break
 
 
 def _carry_moved(out, gone, changes, base, base_paras, added, current):
@@ -400,7 +424,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
     out = ChangeSet(changes.input, [], [], [], list(changes.collisions), list(changes.unplaced),
                     changes.ignored)
     _carry_others(out, changes, pairings, names, base, current)
-    lost, by_para, reached, gone = {}, {}, {}, []
+    lost, by_para, reached, gone, fresh = {}, {}, {}, [], []
     for item in changes.edits:
         if isinstance(item, ParaInsert) and item.story not in names:
             out.unplaced.append(Unplaced(changes.input, item.author, item.story, None, item.text, "paragraph removed since"))
@@ -418,6 +442,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             same = _already_there(item, added.get(gap, []), current, item.after_key)
             if same is None:
                 out.edits.append(item)
+                fresh.append((item, gap))
                 continue
             added[gap].remove(same)
             reached[gap] = max(item.after_key or "", _paras_of(same)[-1].key, key=para_index)
@@ -449,6 +474,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         # One person at a time: a combined draft holds several people's changes, and each keeps their own version.
         by_para.setdefault((item.para_key, item.author), (pairing, []))[1].append((item, hit))
     _carry_moved(out, gone, changes, base, base_paras, added, current)
+    _rival_clauses(out, fresh, added, base_paras, current)
     _drop_returns(out, current_paras, current)
     for pairing, rows in by_para.values():
         _carry_paragraph(out, pairing, rows, current)

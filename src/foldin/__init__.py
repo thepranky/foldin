@@ -53,7 +53,7 @@ def _report(plan, current):
     collisions = []
     in_collision, unplaced_by = set(), {}
     for collision in plan.collisions:
-        in_collision.update(m.input for m in collision.members)
+        in_collision.update(collision.inputs or [m.input for m in collision.members])
         if collision.members and isinstance(collision.members[0], ParaInsert):
             snippet, versions = " / ".join(m.text for m in collision.members), [(m.author, m.text) for m in collision.members]
         else:
@@ -126,6 +126,7 @@ def combine(current, inputs, versions, *, when, title="this document", signed="F
     from foldin.planning import InputInfo, plan
     from foldin.writing import write
 
+    inputs = list(inputs)  # it is read twice
     _checked(inputs, when, signed)
     current_id, current_raw = current
     current_view = _read(current_raw, current_id)
@@ -154,6 +155,12 @@ def combine(current, inputs, versions, *, when, title="this document", signed="F
             if found.state == "ambiguous":
                 raise AmbiguousBase(index, item.name, found.candidates)
             base_id = found.version_id
+            if len(found.candidates) > 1 and found.candidates[1][1] == 1.0:
+                # The same words: the base is the one this copy changed least, links and formatting included.
+                def size(version_id):
+                    out = changes_for(index, version(version_id), copy, author=item.author, signed=signed)
+                    return len(out.edits) + len(out.others)
+                base_id = min((v for v, similarity in found.candidates if similarity == 1.0), key=size)
         base = version(base_id)
         if base_id == current_id:
             copies[index] = copy
