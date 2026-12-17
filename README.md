@@ -20,7 +20,7 @@ You send a Word document to six people. Six marked-up copies come back. Foldin f
 Python 3.12 or later.
 
 ```
-pip install foldin
+pip install git+https://github.com/thepranky/foldin
 ```
 
 ```
