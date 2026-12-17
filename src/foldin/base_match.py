@@ -43,11 +43,16 @@ def _matched(a, b):
     return sum(block.size for block in SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
 
 
+def _words(text):
+    return [t for t in tokens(text) if any(c.isalnum() for c in t)]
+
+
 def distance(a, b):
     """(tokens that differ, total tokens) between two documents given as lists of normalized paragraphs."""
     differ, total = 0, 0
     for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        ta, tb = tokens(" ".join(a[i1:i2])), tokens(" ".join(b[j1:j2]))
+        # Words only: spaces and full stops are in every document.
+        ta, tb = _words(" ".join(a[i1:i2])), _words(" ".join(b[j1:j2]))
         total += len(ta) + len(tb)
         if tag != "equal":
             differ += len(ta) + len(tb) - 2 * _matched(ta, tb)

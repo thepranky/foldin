@@ -87,7 +87,7 @@ def _report(plan, current):
         status = "unplaced" if unplaced_by.get(info.index) else "collisions" if info.index in in_collision else "clean"
         inputs.append({"name": info.name, "author": info.author, "base_version_id": info.base_version_id, "status": status,
                        "placed": placed_by.get(info.index, 0), "unplaced": unplaced_by.get(info.index, 0),
-                       "duplicates": info.duplicates, **info.ignored})
+                       "duplicates": info.duplicates, "comments_added": sum(1 for c in plan.comments if c.input == info.index), **info.ignored})
     return {"inputs": inputs, "collisions": collisions, "unplaced": unplaced}
 
 

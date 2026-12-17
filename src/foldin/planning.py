@@ -6,6 +6,8 @@ import re
 from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 
+from lxml import etree
+
 from foldin.changes import (
     PLAIN,
     SENTENCE_WORDS,
@@ -18,6 +20,7 @@ from foldin.changes import (
     ParaDelete,
     ParaInsert,
     Unplaced,
+    _details_of,
     _reads,
     apply_edits,
     collision_sides,
@@ -29,6 +32,7 @@ from foldin.changes import (
     normalize,
     note_layout,
     para_index,
+    styles_on_words,
     unplaced_change,
 )
 from foldin.formatting import Setting, appearance, describe
@@ -139,21 +143,51 @@ def _moved_to(changes, para):
     return found[1] if found else None
 
 
+def _moved_word_for_word(changes, para):
+    """The new clause in a copy that says exactly what ``para`` said, away from where it was: a short clause moved."""
+    plain = normalize(para.text)[0]
+    return next((i for i in changes if isinstance(i, ParaInsert) and i.kind == "para" and i.story == para.story and
+                 len(plain.split()) > 1 and _reads(i.text)[0] == plain and para_index(i.after_key) not in {para.index, para.index - 1}), None)
+
+
+def _row_moved_to(changes, row, text):
+    """Where a copy puts a table row it took out: a new row with the same words in each cell."""
+    return next((i for i in changes if isinstance(i, ParaInsert) and i.kind == "row" and normalize(i.text)[0] == text and i.after_key != row), None)
+
+
 def _split_moves(placed, changesets, shared_by, paras):
-    """One clause taken out by several people who don't agree where it goes, if anywhere: (what is left of ``placed``, the clashes)."""
+    """One clause or row taken out by several people who don't agree where it goes, if anywhere:
+    (what is left of ``placed``, the clashes, what to report)."""
     by_input = {c.input: c for c in changesets}
-    rest, found = [], []
+    rest, found, told = [], [], []
     for item in placed:
+        if isinstance(item, ParaDelete) and item.row and item.row == item.para_key:
+            rest.append(item)
+            # A row: the same words in each cell, put back somewhere else or not at all.
+            people = shared_by(item)
+            if len(people) < 2:
+                continue
+            keys = [e.para_key for e in by_input[item.input].edits if isinstance(e, ParaDelete) and e.row == item.row]
+            text = normalize(" | ".join(paras[k].text for k in keys))[0]
+            moved = {m: _row_moved_to(by_input[m.input].edits, item.row, text) for m in people}
+            if len({(to.after_key, to.before) if to else None for to in moved.values()}) > 1 and any(moved.values()):
+                names = [m.author for m in people]
+                for m in people:
+                    others = joined_names([n for n in names if n != m.author])
+                    told.append(Unplaced(m.input, m.author, m.story, item.row, text, f"Row {'moved' if moved[m] else 'deleted'} by {m.author}",
+                                         f"{others} put this row somewhere else or took it out: keep it in one place"))
+            continue
         people = shared_by(item) if isinstance(item, ParaDelete) and not item.row else [item]
-        # Short lines, such as "[Reserved]", come and go without being moved.
-        moves = len(people) > 1 and len(paras[item.para_key].text.split()) >= SENTENCE_WORDS
+        # Short lines, such as "[Reserved]", come and go without being moved, unless somebody put the same words back elsewhere.
+        moves = len(people) > 1 and (len(paras[item.para_key].text.split()) >= SENTENCE_WORDS or
+                                     any(_moved_word_for_word(by_input[m.input].edits, paras[m.para_key]) for m in people))
         places = {(to.after_key, to.before, to.depth) if (to := _moved_to(by_input[m.input].edits, paras[m.para_key])) is not None else None for m in people} if moves else {None}
         if len(places) > 1:
             found.append(Collision(item.story, item.para_key, 0, len(paras[item.para_key].text), sorted(people, key=lambda m: m.input), False,
                                    tuple(dict.fromkeys(m.author for m in people))))
         else:
             rest.append(item)
-    return rest, found
+    return rest, found, told
 
 
 def _overlap(text, a, b):
@@ -438,7 +472,7 @@ def _once(comments, inputs):
     for index in dict.fromkeys(c.input for c in comments):
         here = {}
         for comment in [c for c in comments if c.input == index]:
-            key = (comment.story, comment.para_key, comment.ref.author, normalize(comment.ref.text)[0], comment.parent_key)
+            key = (comment.story, comment.para_key, comment.start, comment.end, comment.ref.author, normalize(comment.ref.text)[0], comment.parent_key)
             here[key] = here.get(key, 0) + 1
             if here[key] > kept.get(key, 0):
                 kept[key] = here[key]
@@ -478,6 +512,14 @@ def plan(current, changesets, inputs) -> MergePlan:
         unplaced.extend(changes.unplaced)
         unplaced.extend(Unplaced(u.input, author, u.story, u.para_key, u.wording, u.description, u.detail) for u in changes.unsupported)
 
+    # A new clause in a style the current version doesn't have goes in without it, and says so.
+    package = _details_of(current)[0]
+    for item in edits:
+        if isinstance(item, ParaInsert):
+            styles = [s.get(W + "val") for s in styles_on_words(etree.fromstring(item.source_xml))]
+            for name in dict.fromkeys(s for s in styles if not package.has_style(s)):
+                unplaced.append(Unplaced(item.input, item.author, item.story, item.after_key, item.text, f"Formatting change by {item.author}",
+                                         f'the current version has no style "{name}"'))
     for items in kept_rows:
         first = items[0]
         unplaced.append(Unplaced(first.input, first.author, first.story, first.row, " | ".join(paras[i.para_key].text for i in items), "deleted"))
@@ -602,8 +644,9 @@ def plan(current, changesets, inputs) -> MergePlan:
         start = getattr(item, "start", getattr(item, "offset", 0))
         return (order.get(item.story, 99), para_index(item.para_key), start, item.input)
 
-    placed, split = _split_moves(placed, changesets, lambda item: [item, *twins.get(_identity(item), [])], paras)
+    placed, split, moves = _split_moves(placed, changesets, lambda item: [item, *twins.get(_identity(item), [])], paras)
     found.extend(split)
+    unplaced.extend(moves)
     placed = [together(item) for item in placed]
     placed.sort(key=place_key)
     found.sort(key=lambda c: (order.get(c.story, 99), para_index(c.para_key), c.start))

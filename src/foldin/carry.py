@@ -614,6 +614,13 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             else:
                 out.edits.append(placed)
             continue
+        element = now.element(current.stories[now.story])
+        row_element = next(element.iterancestors(W + "tr"), None)
+        if isinstance(item, Edit) and row_element is not None and row_element.find(f"{W}trPr/{W}del") is not None:
+            # The current version takes the whole row out with tracking: the change would go out with it.
+            out.unplaced.append(Unplaced(changes.input, item.author, now.story, now.key, apply_edits(pairing.copy.text, [item]),
+                                         f"Change by {item.author}", "the current version deletes this row with tracking"))
+            continue
         hit = [r for r in regions if _collides(pairing.copy.text, item.start, item.end, r[0], r[1])]
         # One person at a time: a combined draft holds several people's changes, and each keeps their own version.
         row = (item, hit)
@@ -651,11 +658,15 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         first = edits[0]
         out.unplaced.append(Unplaced(changes.input, first.author, para.story, None, apply_edits(para.text, edits),
                                      "paragraph removed since"))
+    there = {(c.para_key, c.start, c.end, c.author, normalize(c.text)[0]) for c in current.comments}
     for comment in changes.comments:
         pairing = pairings.get(comment.para_key)
         if pairing is not None:
             start = pairing.base_position(comment.start)
             end = max(start, pairing.base_position(comment.end, end=True))
+            if (pairing.base.key, start, end, comment.ref.author, normalize(comment.ref.text)[0]) in there:
+                out.duplicates += 1  # the current version already has this comment here
+                continue
             out.comments.append(replace(comment, para_key=pairing.base.key, start=start, end=end))
             continue
         anchor = current_paras.get(before.get(comment.para_key)) or next(iter(current_paras.values()), None)

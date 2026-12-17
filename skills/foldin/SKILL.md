@@ -52,7 +52,7 @@ The report is JSON on stdout. Tell the user, in this order:
 3. **What was left alone** (in each of `inputs`, when not 0):
    - `comments_resolved` and `comments_removed`: comments this person resolved or deleted, which are still open in the merged file
    - `spacing`: paragraphs where they changed only spaces, tabs or line breaks, which were not carried
-4. **What went in** for each person: `placed`, not counting clashes. `duplicates` were already there or made by somebody else too. Check `base_version_id`, the version Foldin took the copy to be made from.
+4. **What went in** for each person: `placed`, not counting clashes, and `comments_added`, the new comments and replies. `duplicates` were already there or made by somebody else too. Check `base_version_id`, the version Foldin took the copy to be made from.
 
 Don't pick a side in a clash, and don't accept or reject changes unless asked. If the user wants a view, give it separately from the report. Remind them to read the merged document before relying on it.
 

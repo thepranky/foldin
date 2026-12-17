@@ -49,7 +49,9 @@ def _same(one, other):
 
 def _pick(wanted, paths, answer):
     """Which of ``paths`` somebody means: the path as they typed it before, or a file name only one of them has."""
-    found = [i for i, path in enumerate(paths) if wanted == str(path)] or [i for i, path in enumerate(paths) if wanted == path.name]
+    found = [i for i, path in enumerate(paths) if wanted == str(path) or Path(wanted) == path] \
+        or [i for i, path in enumerate(paths) if Path(wanted).exists() and _same(Path(wanted), path)] \
+        or [i for i, path in enumerate(paths) if wanted == path.name]
     if len(found) != 1:
         raise MergeError("invalid", f"--base {answer}: {'several files are' if found else 'no file is'} called {wanted or 'that'}. "
                                     "Give a copy, then =, then a version, each as you typed it in this command.")

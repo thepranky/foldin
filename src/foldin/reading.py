@@ -28,6 +28,7 @@ W = "{%s}" % W_NS
 W14 = "{http://schemas.microsoft.com/office/word/2010/wordml}"
 W15 = "{http://schemas.microsoft.com/office/word/2012/wordml}"
 MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 
 NOT_WORD = "Only Word documents can be combined."
 UNREADABLE = "This file couldn't be opened."
@@ -142,6 +143,8 @@ class Story:
     paras: list
     root: object = None
     elements: list = field(default_factory=list)  # of each paragraph, in the same order
+    # For a header or footer: the sections that show it, and on which pages, as (section, type), in document order.
+    slots: tuple = ()
 
 
 @dataclass
@@ -461,6 +464,7 @@ def _read_docx(raw):
             paras = [_read_paragraph(p, name, i, anchors, automatic, path_of(p, places)) for i, p in enumerate(elements)]
             _settle_joins(paras, elements)
             stories[name] = Story(name=name, part=part, paras=paras, root=root, elements=elements)
+        _slots(archive, stories)
         comments = _comments(archive)
     lengths = {p.key: len(p.text) for story in stories.values() for p in story.paras}
     starts = {}
@@ -478,6 +482,23 @@ def _read_docx(raw):
         elif local == "commentReference" and row.para_key is None:
             row.para_key, row.start, row.end = key, offset, offset
     return DocView(stories=stories, comments=sorted(comments.values(), key=lambda c: c.id), raw=raw)
+
+
+def _slots(archive, stories):
+    """Which section shows each header and footer: Word may number the parts afresh, but a section keeps its own."""
+    rels = "word/_rels/document.xml.rels"
+    if rels not in archive.namelist():
+        return
+    targets = {rel.get("Id"): rel.get("Target", "") for rel in _parse(archive, rels)}
+    parts = {}
+    for section, properties in enumerate(stories["body"].root.iter(W + "sectPr")):
+        for reference in properties.iter(W + "headerReference", W + "footerReference"):
+            target = targets.get(reference.get(R + "id"), "")
+            part = target.lstrip("/") if target.startswith("/") else "word/" + target
+            parts.setdefault(part, []).append((section, etree.QName(reference).localname, reference.get(W + "type", "default")))
+    for name, story in stories.items():
+        if name.startswith(("header:", "footer:")):
+            story.slots = tuple(parts.get(story.part, ()))
 
 
 def _settle_joins(paras, elements):

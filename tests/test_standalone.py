@@ -68,6 +68,14 @@ class CommandLineTests(TestCase):
         self.assertNotEqual(code, 2)
         self.assertEqual(json.loads(out)["inputs"][0]["base_version_id"], "v2.docx")
 
+    def test_an_answer_takes_the_paths_as_typed(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.chdir(self.root), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["merge", "./v3.docx", "./copy.docx:Anne", "--version", "./v2.docx", "--out", "out.docx", "--when", WHEN,
+                         "--base", "./copy.docx=./v2.docx"])
+        self.assertNotEqual(code, 2, err.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["inputs"][0]["base_version_id"], "v2.docx")
+
     def test_an_answer_about_an_unknown_file_is_refused(self):
         for answer in ("other.docx=v2.docx", "copy.docx=v9.docx", "copy.docx"):
             code, _, err = self.run_it("--base", answer)

@@ -42,6 +42,7 @@ from foldin.changes import (
     joined_names,
     normalize,
     sharers,
+    styles_on_words,
     unplaced_change,
     wrappers,
 )
@@ -223,6 +224,12 @@ class _Paragraph:
             run = event.node.getparent()
             if start < x < end:
                 self._split_run(run, event.node, x - start)
+                return
+            if x == end and event.node.tag == W + "t" and any(c.tag != W + "rPr" for c in run[list(run).index(event.node) + 1:]):
+                # Something after the words in the same run, such as a footnote number, is not part of them.
+                self._split_run(run, event.node, len(event.text))
+                second = run.getnext()
+                second.remove(next(c for c in second if c.tag == W + "t"))  # the words stay in the first, so this one is empty
                 return
             if start == x:
                 before = [c for c in run[:list(run).index(event.node)] if c.tag != W + "rPr"]
@@ -1118,6 +1125,9 @@ class _Writer:
         self._plain(element, targets=self._targets(element))
         self._fresh_ids(element)
         self._import_links(element, dict(item.links), self.stories[item.story].part)
+        for style in list(styles_on_words(element)):
+            if not self._has_style(style.get(W + "val")):
+                style.getparent().remove(style)  # reported: the current version doesn't have it
         known = {(n.kind, n.id) for n in item.notes}
         for mark in list(element.iter(*NOTES)):
             if (etree.QName(mark).localname.removesuffix("Reference"), mark.get(W + "id")) not in known:
@@ -1195,7 +1205,8 @@ class _Writer:
             elif where == "after":
                 last.get(anchor, self.replacements.get(anchor, anchor)).addnext(element)
             else:
-                body = self.trees[self.stories[story].part].getroot().find(W + "body")
+                root = self.trees[self.stories[story].part].getroot()
+                body = root.find(W + "body") if root.find(W + "body") is not None else root  # a header or note holds its lines itself
                 sect = body.find(W + "sectPr")
                 (sect.addprevious(element) if sect is not None else body.append(element))
             last[anchor] = element
@@ -1238,14 +1249,19 @@ class _Writer:
         return next((c.para_id for c in sorted(same, key=lambda c: c.para_key != para_key)), None)
 
     def add_comments(self, point_ops):
+        self.written = {}  # (author, words) -> [(clause, paraId)] of the comments this merge adds
+        self.on_new_words = []  # comments on words that are only there once the edits are written
         for item in sorted(self.plan.comments, key=lambda c: (c.input, c.ref.parent_id is not None, c.ref.id)):
             element = self._import_links(etree.fromstring(item.ref.element, parser=PARSER), item.ref.links, "word/comments.xml")
             self._fresh_ids(element)
             parent = None
             if item.ref.parent_id is not None:
+                # Its comment may have come in another copy, written here a moment ago, or be in the file already.
+                written = sorted(self.written.get(item.parent_key, []), key=lambda row: row[0] != item.para_key)
                 parent = self.new_comment_ids.get((item.input, item.ref.parent_id), (None, None))[1] \
-                    or self._existing_para_id(item.parent_key, item.para_key)
+                    or (written[0][1] if written else None) or self._existing_para_id(item.parent_key, item.para_key)
             comment_id, para_id = self._add_comment(element, parent_para_id=parent)
+            self.written.setdefault((item.ref.author, normalize(item.ref.text)[0]), []).append((item.para_key, para_id))
             self.new_comment_ids[(item.input, item.ref.id)] = (comment_id, para_id)
             start, end, reference = self._markers(comment_id)
             if not item.para_key.startswith("body:"):
@@ -1253,8 +1269,30 @@ class _Writer:
                 if element is not None:
                     element.extend([start, end, reference])
                 continue
+            if item.new_words:
+                self.on_new_words.append((item, start, end, reference))
+                continue
             point_ops.setdefault(item.para_key, []).append((item.end, 1, [end, reference]))
             point_ops[item.para_key].append((item.start, 0, [start]))
+
+    def mark_new_words(self, text_ops):
+        """Comments on new words, around those words now that they are written."""
+        for item, start, end, reference in self.on_new_words:
+            paragraph = _Paragraph(self.elements[item.para_key])
+            text = "".join(event.text for event, _, _ in paragraph.events())
+            # Where the comment's place is now: moved on by the changes written before it.
+            moved = sum(len(op.text) - (op.end - op.start) for op in text_ops.get(item.para_key, [])
+                        if isinstance(op, Edit) and op.end <= item.start and (op.start, op.end) != (item.start, item.end))
+            found = [k for k in range(len(text)) if text.startswith(item.new_words, k)]
+            if not found:
+                paragraph.split_at(item.start + moved)
+                paragraph.place_after_offset(item.start + moved, [start, end, reference])
+                continue
+            at = min(found, key=lambda k: abs(k - item.start - moved))
+            paragraph.split_at(at + len(item.new_words))
+            paragraph.place_after_offset(at + len(item.new_words), [end, reference])
+            paragraph.split_at(at)
+            paragraph.place_after_offset(at, [start])
 
     def add_unplaced(self):
         for item in self.plan.unplaced:
@@ -1302,6 +1340,7 @@ class _Writer:
                     self.apply_delete(op)
                 else:
                     self.apply_edit(op)
+        self.mark_new_words(text_ops)
         inserts = {}
         for item in self.plan.placed:
             if isinstance(item, ParaInsert):

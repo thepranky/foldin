@@ -211,6 +211,8 @@ class NewComment:
     ref: object  # reading.CommentRef
     # (author, text) of the comment this one replies to, when it replies to one.
     parent_key: tuple | None = None
+    # The words it is on, when they are all new in the copy: they are only there once the edits are written.
+    new_words: str = ""
 
 
 @dataclass(frozen=True)
@@ -714,10 +716,19 @@ class Pairing:
         return len(self.base.text)
 
 
+LONG_TEXT = 2_000  # words, past which sharing most of them is enough to be related
+
+
 def _unrelated(a, b):
     """Two whole sentences with little in common: one clause was deleted and another written in its place."""
     words_a, words_b = [w.lower() for w in WORD.findall(a)], [w.lower() for w in WORD.findall(b)]
     if min(len(words_a), len(words_b)) < SENTENCE_WORDS:
+        return False
+    # The words they share, in any order, bound how alike they can be; a whole table compared in order takes long.
+    shared = 2 * sum((Counter(words_a) & Counter(words_b)).values()) / (len(words_a) + len(words_b))
+    if shared < UNRELATED_SIMILARITY:
+        return True
+    if len(words_a) + len(words_b) > LONG_TEXT:
         return False
     return _token_matcher(words_a, words_b).ratio() < UNRELATED_SIMILARITY
 
@@ -766,6 +777,43 @@ def _best_pairs(old, new, last=(), never=()):
     return out
 
 
+def _slid(opcodes, a, b):
+    """Paragraphs only one side has, moved along the same lines on either side of them so that they start where the
+    other side has nothing like them: an appendix taken out goes from its own heading, not from the last fee line of
+    the appendix before it, which reads the same."""
+    ops = [list(op) for op in opcodes]
+    others = (set(b), set(a))
+    for k in range(1, len(ops) - 1):
+        tag, i1, i2, j1, j2 = ops[k]
+        if tag not in {"delete", "insert"} or ops[k - 1][0] != "equal" or ops[k + 1][0] != "equal":
+            continue
+        side, lo, hi, other = (a, i1, i2, others[0]) if tag == "delete" else (b, j1, j2, others[1])
+        if side[lo] not in other:
+            continue
+        before = ops[k - 1][2] - ops[k - 1][1]  # how far it can go back, and forward, along equal lines
+        after = ops[k + 1][2] - ops[k + 1][1]
+        shifts = []
+        shift = 0
+        while -shift < before and side[lo + shift - 1] == side[hi + shift - 1]:
+            shift -= 1
+            shifts.append(shift)
+        shift = 0
+        while shift < after and side[lo + shift] == side[hi + shift]:
+            shift += 1
+            shifts.append(shift)
+        good = sorted((abs(n), n) for n in shifts if side[lo + n] not in other)
+        if not good:
+            continue
+        shift = good[0][1]
+        for at in (1, 2, 3, 4):
+            ops[k][at] += shift
+        ops[k - 1][2] += shift
+        ops[k - 1][4] += shift
+        ops[k + 1][1] += shift
+        ops[k + 1][3] += shift
+    return [tuple(op) for op in ops if op[1] != op[2] or op[3] != op[4]]
+
+
 def align(base_paras, copy_paras):
     """Yield ("pair", b, c) / ("delete", b, None) / ("insert", after_base_or_None, c) in document order."""
     nb = [normalize(p.text)[0] for p in base_paras]
@@ -776,7 +824,7 @@ def align(base_paras, copy_paras):
     olds = [out(p, text) for p, text in zip(base_paras, nb)]
     # A moved clause still reads like the old one, but its old place is the one that was struck out.
     places = [f"\0{position}" if getattr(p, "moved_here", False) else out(p, text) for position, (p, text) in enumerate(zip(copy_paras, nc))]
-    for tag, i1, i2, j1, j2 in SequenceMatcher(None, olds, places, autojunk=False).get_opcodes():
+    for tag, i1, i2, j1, j2 in _slid(SequenceMatcher(None, olds, places, autojunk=False).get_opcodes(), olds, places):
         if tag == "equal":
             for offset in range(i2 - i1):
                 yield "pair", base_paras[i1 + offset], copy_paras[j1 + offset]
@@ -827,6 +875,12 @@ def pair_stories(base, copy):
     for kind in kinds:
         ours = [n for n in base.stories if n.split(":")[0] == kind]
         theirs = [n for n in copy.stories if n.split(":")[0] == kind]
+        if kind in {"header", "footer"}:
+            # Each section's own header faces the same section's, whatever the parts are called.
+            slots = [{view.stories[n].slots: n for n in names} for view, names in ((base, ours), (copy, theirs))]
+            if all(len(found) == len(names) and () not in found for found, names in zip(slots, (ours, theirs))) and slots[0].keys() == slots[1].keys():
+                out.extend((name, slots[1][key]) for key, name in slots[0].items())
+                continue
         if kind not in {"footnote", "endnote"} and ours == theirs:
             out.extend(zip(ours, theirs))
             continue
@@ -944,6 +998,7 @@ def _pair_edits(index, pairing, author, before, after):
             moved = _where_struck(base.text, copy.text, start, end, cs, ce, near)
             if base.text[moved[0]:moved[1]] == "".join(s.text for s in near):
                 spans = near
+        start, end, cs, ce = _within_word(base.text, copy, start, end, cs, ce, spans)
         start, end, cs, ce = _where_struck(base.text, copy.text, start, end, cs, ce, spans)
         # A retyped phrase keeps some of its words, so the deletion may sit a few words away from the word that differs.
         # Text next to the gap that someone inserted with tracking shows who made the change.
@@ -973,6 +1028,30 @@ def _pair_edits(index, pairing, author, before, after):
                                   struck=_struck_by(base.text, start, end, spans) if start != end else ()))
                 start = end
     return edits, automatic
+
+
+def _within_word(old_text, copy, start, end, cs, ce, spans):
+    """Somebody added or struck out a few characters of a word with tracking, "500" to "5000": the comparison sees a
+    new word, but only those characters changed, and they are that person's."""
+    old, new = old_text[start:end], copy.text[cs:ce]
+    if start == end or cs == ce or old == new:
+        return start, end, cs, ce
+
+    def untracked(a, b):
+        return all(copy.inserted_by[k] is None for k in range(a, b))
+
+    if not spans and len(new) > len(old):
+        if new.startswith(old) and untracked(cs, cs + len(old)) and not untracked(cs + len(old), ce):
+            return end, end, cs + len(old), ce
+        if new.endswith(old) and untracked(ce - len(old), ce) and not untracked(cs, ce - len(old)):
+            return start, start, cs, ce - len(old)
+    if spans and len(old) > len(new) and untracked(cs, ce):
+        struck = "".join(s.text for s in spans)
+        if old == new + struck:
+            return start + len(new), end, ce, ce
+        if old == struck + new:
+            return start, end - len(new), cs, cs
+    return start, end, cs, ce
 
 
 def _struck_beside(copy, start, end):
@@ -1115,6 +1194,15 @@ def _all_automatic(para):
     return bool(para.text.strip()) and all(a for a, c in zip(para.automatic, para.text) if not c.isspace())
 
 
+def styles_on_words(element):
+    """The paragraph styles in ``element``, and the character styles of runs with words: a comment or footnote mark's own style
+    is one Word knows anyway."""
+    for style in element.iter(W + "pStyle", W + "rStyle"):
+        run = style.getparent().getparent()
+        if style.tag == W + "pStyle" or run.find(W + "t") is not None:
+            yield style
+
+
 def _details_of(view):
     """The package and paragraph details of a view, read once."""
     from foldin.leftovers import Package, details
@@ -1168,8 +1256,10 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
     automatic = spacing = 0
     holders = [_note_holders(view) for view in (base, copy)]
     # A note whose reference was deleted with tracking is still in the file, but it is gone from the page.
+    paired_stories = pair_stories(base, copy)
+    as_copy = {a: b for a, b in paired_stories if a is not None and b is not None}
     stories = [(a, None) if a in holders[0] and b is not None and b.startswith(("footnote", "endnote")) and b not in holders[1] else (a, b)
-               for a, b in pair_stories(base, copy)]
+               for a, b in paired_stories]
     bookmarks = {n.get(W + "name") for story in base.stories.values() for n in story.root.iter(W + "bookmarkStart")}
     removed_notes, new_notes = [], []
 
@@ -1428,7 +1518,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
             who, date = (change.get(W + "author", ""), change.get(W + "date")) if change is not None else (author, None)
             others.append(Layout(input, name, b.key, tuple(settings), who, date, c.text))
     _note_changes(input, base, copy, copy_package, pairings, holders, removed_notes, new_notes, edits, others, report, author,
-                  {b: a for a, b in stories if a is not None and b is not None})
+                  {b: a for a, b in stories if a is not None and b is not None}, as_copy)
     both = [(a, b) for a, b in stories if a is not None and b is not None]
     for name, key, change, wording in document_changes(base, copy, base_package, copy_package, both):
         report(name, key, change, wording)
@@ -1458,7 +1548,7 @@ def _note_moved(before, after, pairings):
     return bool(para.text[min(at, ref.offset):max(at, ref.offset)].strip())
 
 
-def _note_changes(input, base, copy, package, pairings, holders, removed, new, edits, others, report, author, as_base):
+def _note_changes(input, base, copy, package, pairings, holders, removed, new, edits, others, report, author, as_base, as_copy):
     """Footnotes added to, or taken out of, paragraphs that stay. Notes in new or deleted paragraphs go with them."""
     kept = {p.base.key for p in pairings.values()}
     for name in removed:
@@ -1468,11 +1558,21 @@ def _note_changes(input, base, copy, package, pairings, holders, removed, new, e
         if para is not None and para.key in kept:
             copied = next(p.copy for p in pairings.values() if p.base is para)
             element = copied.element(_story_of(copy, copied))
-            mark = next((a for n in element.iter(*NOTES) for a in n.iterancestors() if a.tag == W + "del"), None)
+            # Whoever struck out this note's own reference: others in the paragraph may have struck out theirs.
+            _, _, copy_id = as_copy.get(name, "").partition(":")
+            references = [n for n in element.iter(W + kind + "Reference") if n.get(W + "id") == copy_id] or list(element.iter(*NOTES))
+            mark = next((a for n in references for a in n.iterancestors() if a.tag == W + "del"), None)
             who, date = (mark.get(W + "author", ""), mark.get(W + "date")) if mark is not None else (author, None)
             others.append(NoteDelete(input, para.story, para.key, name, text, who, date))
         elif para is None and text.strip():
             report(name, None, f"Removed {kind}", text)
+    for pairing in pairings.values():
+        # The same notes, put in another order: say so, rather than leave the old order as if nothing had changed.
+        old_order = [f"{r.kind}:{r.id}" for r in pairing.base.notes]
+        new_order = [as_base.get(f"{r.kind}:{r.id}") for r in pairing.copy.notes]
+        shared = set(old_order) & set(new_order)
+        if [n for n in old_order if n in shared] != [n for n in new_order if n in shared]:
+            report(pairing.base.story, pairing.base.key, "Note order change", pairing.copy.text)
     inside = {}
     for name in new:
         kind, _, note_id = name.partition(":")
@@ -1603,7 +1703,8 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
         if pairing is not None:
             start = pairing.base_position(comment.start)
             end = max(start, pairing.base_position(comment.end, end=True))
-            out.append(NewComment(input, pairing.base.story, pairing.base.key, start, end, comment, parent_key))
+            words = copy_paras[comment.para_key].text[comment.start:comment.end] if start == end and comment.start < comment.end else ""
+            out.append(NewComment(input, pairing.base.story, pairing.base.key, start, end, comment, parent_key, words))
             continue
         if comment.para_key in struck_at:  # on a clause this person took out: people say why
             para = base_paras[struck_at[comment.para_key]]
