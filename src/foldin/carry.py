@@ -582,7 +582,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                 out.unplaced.append(Unplaced(changes.input, item.author, item.story, before.get(item.after_key), item.text, "paragraph removed since"))
                 continue
             after = before.get(item.after_key) if item.after_key else None
-            if item.depth and after is not None and (item.kind == "para" and _in_struck_row(current, item.story, after)
+            if item.depth and after is not None and (item.kind in ("para", "table") and _in_struck_row(current, item.story, after)
                                                      or item.kind == "row" and _in_struck_row(current, item.story, after, item.depth)):
                 # The current version takes the whole row out with tracking: the new clause would go out with it.
                 out.unplaced.append(Unplaced(changes.input, item.author, item.story, after, item.text, f"Change by {item.author}",
@@ -754,6 +754,13 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             continue
         anchor = current_paras.get(before.get(comment.para_key))
         was = base_paras.get(comment.para_key)
+        # A clause moved since: the one place where the current version has it word for word, that nothing else pairs with.
+        if was is not None and not comment.ends_in and normalize(was.text)[0]:
+            paired = {pg.base.key for pg in pairings.values()}
+            moved = [p for p in current_paras.values() if p.key not in paired and normalize(p.text)[0] == normalize(was.text)[0]]
+            if len(moved) == 1 and was.text == moved[0].text:
+                out.comments.append(replace(comment, story=moved[0].story, para_key=moved[0].key))
+                continue
         # A clause removed since keeps its comment beside where it was, at the end of the clause before it; not a
         # table cell, where the one before may be in another table that reads alike.
         if comment.on_struck or (was is not None and not was.in_table and anchor is not None and not anchor.in_table):

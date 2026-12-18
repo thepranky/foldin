@@ -439,9 +439,58 @@ def _comments(archive):
     return rows
 
 
+# Parts this program finds by their usual names: a package may call them otherwise, and its links say which they are.
+USUAL_PARTS = {kind: f"word/{kind}.xml" for kind in ("comments", "commentsExtended", "commentsIds", "commentsExtensible", "footnotes",
+                                                     "endnotes", "people", "numbering", "styles", "settings")}
+
+
+def usual_names(raw: bytes) -> bytes:
+    """The package with its comments, notes, styles and the like under their usual names, found through the document's
+    links. Unchanged if they have them already, or if it can't be read: reading it then says why."""
+    try:
+        with open_package(raw) as archive:
+            names = archive.namelist()
+            rels = "word/_rels/document.xml.rels"
+            if rels not in names:
+                return raw
+            links = _parse(archive, rels)
+            moves = {}
+            for link in links:
+                kind = link.get("Type", "").rsplit("/", 1)[-1]
+                target = link.get("Target", "")
+                if kind not in USUAL_PARTS or link.get("TargetMode") == "External" or target.startswith("/"):
+                    continue
+                part = posixpath.normpath("word/" + target)
+                usual = USUAL_PARTS[kind]
+                # Only beside the document, so that the links of the part itself still point where they did.
+                if part != usual and part in names and usual not in names and posixpath.dirname(part) == "word":
+                    moves[part] = usual
+                    link.set("Target", usual.removeprefix("word/"))
+            if not moves:
+                return raw
+            types = _parse(archive, "[Content_Types].xml") if "[Content_Types].xml" in names else None
+            for node in types if types is not None else ():
+                if node.get("PartName", "").lstrip("/") in moves:
+                    node.set("PartName", "/" + moves[node.get("PartName").lstrip("/")])
+            renamed = {**moves, **{f"word/_rels/{posixpath.basename(a)}.rels": f"word/_rels/{posixpath.basename(b)}.rels" for a, b in moves.items()}}
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as package:
+                for entry in archive.infolist():
+                    if entry.filename == rels:
+                        data = etree.tostring(links, xml_declaration=True, encoding="UTF-8", standalone=True)
+                    elif entry.filename == "[Content_Types].xml" and types is not None:
+                        data = etree.tostring(types, xml_declaration=True, encoding="UTF-8", standalone=True)
+                    else:
+                        data = archive.read(entry.filename)
+                    package.writestr(renamed.get(entry.filename, entry.filename), data)
+            return out.getvalue()
+    except (MergeError, *DAMAGED):
+        return raw
+
+
 def read_docx(raw: bytes) -> DocView:
     try:
-        return _read_docx(raw)
+        return _read_docx(usual_names(raw))
     except DAMAGED as error:
         raise MergeError("unreadable", UNREADABLE, 400) from error
 

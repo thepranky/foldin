@@ -165,8 +165,9 @@ def _paragraph(block, ids, links, extra=""):
 
 
 def _cell(cell, ids, links):
-    """A cell's paragraphs: one, from words or a ``P``, or several from a list of them."""
-    return "".join(_paragraph(p if isinstance(p, P) else P(p), ids, links) for p in (cell if isinstance(cell, list) else [cell]))
+    """A cell's paragraphs: one, from words or a ``P``, or several from a list of them, which may hold tables."""
+    return "".join(_table(p, ids, links) if isinstance(p, T) else _paragraph(p if isinstance(p, P) else P(p), ids, links)
+                   for p in (cell if isinstance(cell, list) else [cell]))
 
 
 def _table(block, ids, links):

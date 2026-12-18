@@ -367,7 +367,17 @@ def _into_control(wrapper, control):
     element = wrapper
     while element.getparent() is not None and element.getparent().tag != W + "p":
         if element.getparent().tag == W + "sdtContent":
-            return  # inside a control already
+            other = element.getparent().getparent()
+            if ours(other):
+                return  # inside it already
+            # Written at one end of the control beside it: out of that one, at that end.
+            if element.getnext() is None:
+                other.addnext(element)
+            elif element.getprevious() is None:
+                other.addprevious(element)
+            else:
+                return
+            continue
         element = element.getparent()
     if ours(element.getnext()) and element.getnext().find(W + "sdtContent") is not None:
         element.getnext().find(W + "sdtContent").insert(0, element)
@@ -1354,6 +1364,7 @@ class _Writer:
     def add_comments(self, point_ops):
         self.written = {}  # (author, words) -> [(clause, start, paraId, end)] of the comments this merge adds
         self.on_new_words = []  # comments on words that are only there once the edits are written
+        self.among_new_words = []  # (clause, offset, the new words before, markers): ends of ranges among them
         for item in sorted(self.plan.comments, key=lambda c: (c.input, c.ref.parent_id is not None, c.ref.id)):
             element = self._import_links(etree.fromstring(item.ref.element, parser=PARSER), item.ref.links, "word/comments.xml")
             self._fresh_ids(element)
@@ -1374,9 +1385,15 @@ class _Writer:
                 self.on_new_words.append((item, start, end, reference))
                 continue
             last, at = item.ends_in or (item.para_key, item.end)
-            point_ops.setdefault(last, []).append((at, 1, [end], True))
-            point_ops[last].append((at, 2, [reference], False))
-            point_ops.setdefault(item.para_key, []).append((item.start, 0, [start], True))
+            if item.ends_after:  # part way through new words: once they are written
+                self.among_new_words.append((last, at, item.ends_after, [end, reference]))
+            else:
+                point_ops.setdefault(last, []).append((at, 1, [end], True))
+                point_ops[last].append((at, 2, [reference], False))
+            if item.starts_after:
+                self.among_new_words.append((item.para_key, item.start, item.starts_after, [start]))
+            else:
+                point_ops.setdefault(item.para_key, []).append((item.start, 0, [start], True))
 
     def mark_new_words(self, text_ops):
         """Comments on new words, around those words now that they are written."""
@@ -1400,6 +1417,17 @@ class _Writer:
             paragraph.place_after_offset(at + len(item.new_words), [reference])
             paragraph.place_after_offset(at + len(item.new_words), [end], in_revision=True)
             paragraph.place_after_offset(at, [start], in_revision=True)
+
+    def mark_among_new_words(self, text_ops):
+        """The ends of ranges that fall part way through new words, after the new words before them."""
+        for key, offset, before, markers in self.among_new_words:
+            paragraph = _Paragraph(self.elements[key])
+            text = "".join(event.text for event, _, _ in paragraph.events())
+            moved = sum(len(op.text) - (op.end - op.start) for op in text_ops.get(key, []) if isinstance(op, Edit) and op.end < offset)
+            found = [k for k in range(len(text)) if text.startswith(before, k)]
+            at = min(found, key=lambda k: abs(k - offset - moved)) + len(before) if found else offset + moved
+            paragraph.split_at(at)
+            paragraph.place_after_offset(at, markers, in_revision=True)
 
     def add_unplaced(self):
         for item in self.plan.unplaced:
@@ -1449,6 +1477,7 @@ class _Writer:
                 else:
                     self.apply_edit(op)
         self.mark_new_words(text_ops)
+        self.mark_among_new_words(text_ops)
         inserts = {}
         for item in self.plan.placed:
             if isinstance(item, ParaInsert):

@@ -87,7 +87,8 @@ def _row(item, paras, copy_paras=None):
     text = paras.get(getattr(item, "para_key", None) or getattr(item, "after_key", None), "")
     row = {"author": getattr(item, "author", None), "paragraph": text, "old": "", "new": ""}
     if isinstance(item, Edit) and not item.relink:
-        return {"kind": "edit", **row, "old": text[item.start:item.end], "new": item.text}
+        notes = [{"kind": note.kind, "text": note.text, "after": item.text[:at]} for at, note in item.notes]
+        return {"kind": "edit", **row, "old": text[item.start:item.end], "new": item.text, **({"notes": notes} if notes else {})}
     if isinstance(item, ParaInsert):
         kind = {"para": "new clause", "row": "new table row", "table": "new table"}[item.kind]
         if item.after_key is None:  # first in the document: before what is first now
@@ -130,6 +131,17 @@ def _changes(args):
         missing = missing_styles(item, base) if isinstance(item, ParaInsert) else []
         if missing:
             row["detail"] = "the base has no style " + ", ".join(f'"{name}"' for name in missing) + ": the words go in without it"
+    # A deleted table row is one change, whatever its cells: its words, a bar between each cell.
+    whole, merged = {}, []
+    for item, row in zip(items, rows):
+        if isinstance(item, ParaDelete) and item.row:
+            if (item.row, row["author"]) in whole:
+                whole[item.row, row["author"]]["old"] += " | " + row["old"]
+                continue
+            whole[item.row, row["author"]] = row
+            row["paragraph"] = paras.get(item.row, row["paragraph"])
+        merged.append(row)
+    rows = merged
     print(json.dumps({"changes": rows, "ignored": found.ignored}, indent=2, ensure_ascii=False))
     return 0
 

@@ -148,6 +148,32 @@ class CommandLineTests(TestCase):
             main(["changes", "terms.docx", "anne.docx"])
         self.assertEqual(json.loads(out.getvalue())["ignored"]["typography"], 2)
 
+    def test_changes_give_a_deleted_row_as_one_change(self):
+        from tests.fixtures import P, T, docx
+
+        def fees(*names):
+            return docx(P("Fees."), T([[name, "GBP 100"] for name in names]), P("End."))
+
+        (self.root / "terms.docx").write_bytes(fees("Audit", "Storage", "Delivery"))
+        (self.root / "anne.docx").write_bytes(fees("Audit", "Delivery"))
+        out = io.StringIO()
+        with contextlib.chdir(self.root), contextlib.redirect_stdout(out):
+            main(["changes", "terms.docx", "anne.docx"])
+        self.assertEqual([(r["kind"], r["old"]) for r in json.loads(out.getvalue())["changes"]], [("deleted table row", "Storage | GBP 100")])
+
+    def test_changes_list_the_note_in_new_words(self):
+        from tests.fixtures import P, docx
+        from tests.test_final_review import noted
+
+        (self.root / "terms.docx").write_bytes(docx(P("The buyer shall pay charges.")))
+        (self.root / "anne.docx").write_bytes(noted(P("The buyer shall pay storage", " and transit charges."), notes=["Only for bonded goods."],
+                                                    after="The buyer shall pay storage"))
+        out = io.StringIO()
+        with contextlib.chdir(self.root), contextlib.redirect_stdout(out):
+            main(["changes", "terms.docx", "anne.docx"])
+        (row,) = json.loads(out.getvalue())["changes"]
+        self.assertEqual(row["notes"], [{"kind": "footnote", "text": "Only for bonded goods.", "after": "storage"}])
+
     def test_an_answer_about_an_unknown_file_is_refused(self):
         for answer in ("other.docx=v2.docx", "copy.docx=v9.docx", "copy.docx"):
             code, _, err = self.run_it("--base", answer)

@@ -33,6 +33,8 @@ UNRELATED_SIMILARITY = 0.35
 SENTENCE_WORDS = 8
 # Compare every old paragraph of a changed stretch with every new one up to this many pairs.
 EXACT_PAIRS = 2500
+# Past that, how many new paragraphs beyond the length difference each old one is compared with.
+LOOK_AHEAD = 50
 
 
 @dataclass(frozen=True)
@@ -223,6 +225,10 @@ class NewComment:
     on_struck: bool = False
     # Where a range that goes on into a later paragraph ends: (that paragraph, offset).
     ends_in: tuple | None = None
+    # A range over several clauses that starts or ends part way through words the copy added: the new words before
+    # its start, or before its end, which are only there once the edits are written.
+    starts_after: str = ""
+    ends_after: str = ""
 
 
 @dataclass(frozen=True)
@@ -763,9 +769,10 @@ def _best_pairs(old, new, last=(), never=()):
     only when no other one fits, and those in ``never`` not at all.
     """
     if len(old) * len(new) > EXACT_PAIRS:
-        out, j = {}, 0
+        # Each old one is looked for a little way ahead only: as far as the two sides differ in length, and some.
+        out, j, reach = {}, 0, LOOK_AHEAD + abs(len(new) - len(old))
         for i, text in enumerate(old):
-            match = next((k for k in range(j, len(new)) if k not in never and _alike(text, new[k]) >= PAIR_SIMILARITY), None)
+            match = next((k for k in range(j, min(len(new), j + reach)) if k not in never and _alike(text, new[k]) >= PAIR_SIMILARITY), None)
             if match is not None:
                 out[i], j = match, match + 1
         return out
@@ -1127,6 +1134,8 @@ def _add_edits(edits, index, pairing, author, before, after, start, end, cs, ce,
     # Not an insertion the base has pending already: that person didn't touch these words now.
     known = set(base.inserted_by[max(0, start - 1):end + 1])
     beside = [a for a in copy.inserted_by[max(0, cs - 1):ce + 1] if a is not None and a not in known]
+    if any(a is None and not ch.isspace() for a, ch in zip(copy.inserted_by[cs:ce], copy.text[cs:ce])):
+        beside = []  # the copy's own untracked words replace these: the deletion is the copy's too
     deleter = (spans[0].author, spans[0].date, "tracked") if spans else (beside[0], None, "tracked") if beside else (author, None, "untracked")
     segments = _segments(_filled(copy.inserted_by[cs:ce], copy.text[cs:ce]), author)
     if not segments:
@@ -1149,9 +1158,25 @@ def _add_edits(edits, index, pairing, author, before, after, start, end, cs, ce,
                               settings_between(old, new, run), None if same_link else link, past_note=past_note,
                               control=_inline_control(copy, s2, e2),
                               notes=tuple((n.offset - s2, f"{n.kind}:{n.id}") for n in copy.notes
-                                            if s2 < n.offset < e2 or n.offset == s2 == cs and start != end),
+                                            # between two pieces of the new words: after the first
+                                            if s2 < n.offset < e2 or n.offset == s2 == cs and start != end or n.offset == e2 < ce),
                               struck=_struck_by(base.text, start, end, spans) if start != end else ()))
             start = end
+
+
+def _new_before(pairing, offset):
+    """The copy's new words before ``offset``, when it is part way through words the copy added or rewrote."""
+    norm = to_norm(pairing.ic, offset) if offset < len(pairing.copy.text) else len(pairing.nc)
+    for tag, _, _, b1, b2 in pairing.opcodes:
+        if tag != "equal" and b1 < norm < b2:
+            return pairing.copy.text[to_raw(pairing.ic, len(pairing.copy.text), b1):offset]
+    return ""
+
+
+def _struck_words_by(para):
+    """Who took a struck-out clause out: whoever struck its words, if one person did, or else its paragraph mark."""
+    authors = {span.author for span in para.deleted if span.text.strip()}
+    return next(iter(authors)) if len(authors) == 1 else para.mark_deleted_by
 
 
 def _into_its_control(copy, start, cs, ce, base=None):
@@ -1595,7 +1620,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
             continue
         base_story = base.stories[name]
         gone = newly_struck(base_story, copy_story)
-        removed = {normalize(p.original)[0]: p.mark_deleted_by for p in copy_story.paras if p.key in gone}
+        removed = {normalize(p.original)[0]: _struck_words_by(p) for p in copy_story.paras if p.key in gone}
         for para in copy_story.paras:
             para.moved_here = _all_new(para) and normalize(para.text)[0] in removed
         steps, columns, struck = list(_rejoined(line_up(base_story, copy_story, gone), removed)), set(), {}
@@ -1663,7 +1688,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
                     automatic += 1
                 else:
                     # Struck out in the copy: by whoever struck that one out, not another that says the same.
-                    who = copy_story.paras[struck[b.key]].mark_deleted_by if b.key in struck else removed.get(normalize(b.text)[0])
+                    who = _struck_words_by(copy_story.paras[struck[b.key]]) if b.key in struck else removed.get(normalize(b.text)[0])
                     deletion(name, b, step.author or who)
             elif step.action == "row_delete":
                 for para in b.paras:
@@ -1953,8 +1978,11 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
                     ends_in = (pairings[key].base.key, len(pairings[key].base.text))
                 report(pairing.base.story, pairing.base.key, "Comment range change", comment.text,
                        f"it runs on into a new clause, paragraph {para_index(comment.end_key) + 1}, and ends before it here")
+            starts_after = _new_before(pairing, comment.start) if comment.end_key else ""
+            ends_after = _new_before(last, comment.end_offset) if comment.end_key and last is not None and ends_in else ""
             out.append(NewComment(input, pairing.base.story, pairing.base.key, start, end, comment, parent_key, words,
-                                  text[max(0, comment.start - 40):comment.start] if words else "", ends_in=ends_in))
+                                  text[max(0, comment.start - 40):comment.start] if words else "", ends_in=ends_in,
+                                  starts_after=starts_after, ends_after=ends_after))
             continue
         if comment.para_key in struck_at:  # on a clause this person took out: people say why
             para = base_paras[struck_at[comment.para_key]]

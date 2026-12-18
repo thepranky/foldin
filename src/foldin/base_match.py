@@ -16,8 +16,10 @@ from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
+from lxml import etree
+
 from foldin.changes import normalize, tokens
-from foldin.reading import W
+from foldin.reading import DELETIONS, INSERTIONS, NOTES, W
 
 UNRELATED_BELOW = 0.5
 # Ambiguous when the copy's distances to the two closest versions differ by less
@@ -37,7 +39,14 @@ class BaseMatch:
 def _paragraphs(view, *, accepted=False):
     """The document's paragraphs, with its tracked changes rejected, or ``accepted``."""
     out = []
-    for story in _in_order(view):
+    # A footnote or endnote whose number was added with tracking is not there with the changes rejected, nor one whose
+    # number was struck out with them accepted.
+    marks = INSERTIONS if not accepted else DELETIONS
+    tracked = {f"{etree.QName(n).localname.removesuffix('Reference')}:{n.get(W + 'id')}" for story in view.stories.values()
+               for n in story.root.iter(*NOTES) if any(a.tag in marks for a in n.iterancestors())}
+    for name, story in _in_order(view, named=True):
+        if name in tracked:
+            continue
         for p in story.paras:
             # A clause or row added with tracking is not there with the changes rejected; one struck out, with them accepted.
             if accepted and getattr(p, "struck_out", False) or not accepted and p.text and not p.original:
@@ -50,13 +59,14 @@ def _paragraphs(view, *, accepted=False):
     return out
 
 
-def _in_order(view):
+def _in_order(view, named=False):
     """The stories, headers and footers in the order of the sections that show them: a program may number their files afresh."""
     def place(item):
         at, (name, story) = item
         slots = getattr(story, "slots", ())
         return (0, at) if name == "body" else (1, min(slots), at) if slots else (2, at)
-    return [story for _, (_, story) in sorted(enumerate(view.stories.items()), key=place)]
+    ordered = [item for _, item in sorted(enumerate(view.stories.items()), key=place)]
+    return ordered if named else [story for _, story in ordered]
 
 
 def _matched(a, b):
@@ -85,13 +95,18 @@ def _shares_a_word(a, b):
 
 GROWN_KEEPS = 0.9  # a copy that keeps this share of a version's words, in order, grew from it
 GROWN_FROM = 20  # words: fewer say too little
+GROWN_FROM_LINES = 8  # words: a shorter version kept whole is still too little
 
 
 def _grown_from(version, copy):
     """Does the copy keep nearly all of the version, in order, with a lot added: a schedule appended, say? (Or, the
     other way round, a schedule taken out.)"""
     kept = _words(" ".join(version))
-    return len(kept) >= GROWN_FROM and _matched(kept, _words(" ".join(copy)))[1] >= GROWN_KEEPS * len(kept)
+    if len(kept) >= GROWN_FROM:
+        return _matched(kept, _words(" ".join(copy)))[1] >= GROWN_KEEPS * len(kept)
+    # A short version is grown from only if every line of it stands, word for word and in order, in the copy.
+    lines, at = [line for line in version if line.strip()], iter(copy)
+    return len(kept) >= GROWN_FROM_LINES and all(line in at for line in lines)
 
 
 def distance(a, b, *, ordered=False):

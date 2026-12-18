@@ -124,11 +124,13 @@ def combine(current, inputs, versions, *, when, title="this document", signed="F
     from foldin.changes import changes_for
     from foldin.checking import failures, remove_failed
     from foldin.planning import InputInfo, plan
+    from foldin.reading import usual_names
     from foldin.writing import write
 
     inputs = list(inputs)  # it is read twice
     _checked(inputs, when, signed)
     current_id, current_raw = current
+    current_raw = usual_names(current_raw)  # what is read and what is written must name their parts alike
     current_view = _read(current_raw, current_id)
     views = {}
 
