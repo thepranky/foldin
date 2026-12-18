@@ -1283,10 +1283,13 @@ class Speed(unittest.TestCase):
                     *([f"CM{314159 + i:07}"] for i in range(1600))]
             return docx(P("Schedule 2. Equipment."), T(rows), P("End."))
 
-        began = time.perf_counter()
-        result = combine(("now", assets("GEN")), [MergeInput("anne.docx", assets("GN", 1), "Anne")], {}, when="2026-12-01T09:00:00Z")
-        self.assertEqual(result.report["inputs"][0]["status"], "clean")
-        self.assertLess(time.perf_counter() - began, 5)
+        took = []
+        for extra in (0, 1):  # timed against the same change without the extra row: machines differ in speed
+            began = time.perf_counter()
+            result = combine(("now", assets("GEN")), [MergeInput("anne.docx", assets("GN", extra), "Anne")], {}, when="2026-12-01T09:00:00Z")
+            took.append(time.perf_counter() - began)
+            self.assertEqual(result.report["inputs"][0]["status"], "clean")
+        self.assertLess(took[1], 4 * took[0] + 0.5)
 
     def test_a_long_table_with_one_label_on_every_other_row_is_quick(self):
         import time
