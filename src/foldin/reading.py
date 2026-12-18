@@ -114,6 +114,16 @@ class Para:
         return story.elements[self.index]
 
 
+def control_name(control):
+    """What a content control is known by: its id, or else its tag or title (a program may leave the id out)."""
+    properties = control.find(W + "sdtPr")
+    for name in ("id", "tag", "alias"):
+        mark = properties.find(W + name) if properties is not None else None
+        if mark is not None and mark.get(W + "val"):
+            return mark.get(W + "val") if name == "id" else f"{name}={mark.get(W + 'val')}"
+    return None
+
+
 def path_of(element, places):
     """Where an element is in its part: the position of each ancestor among its siblings.
 

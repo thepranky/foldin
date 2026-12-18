@@ -12,6 +12,7 @@ how much those two versions differ from each other.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -19,7 +20,7 @@ from difflib import SequenceMatcher
 from lxml import etree
 
 from foldin.changes import normalize, tokens
-from foldin.reading import DELETIONS, INSERTIONS, NOTES, W
+from foldin.reading import DELETIONS, INSERTIONS, NOTES, W14, W
 
 UNRELATED_BELOW = 0.5
 # Ambiguous when the copy's distances to the two closest versions differ by less
@@ -64,11 +65,11 @@ def _inserted_on(run):
     return next((a.get(W + "date") for a in run.iterancestors(W + "ins")), None) if run is not None else None
 
 
-AROUND = 3  # words on either side that place an open change in its clause
+SENTENCE_END = re.compile(r"[.;:!?](?=\s)")  # where the words around an open change stop: its sentence
 
 
 def _pending(view):
-    """{(who, when, words, the words around them)}: the tracked insertions and deletions still open in the document,
+    """{(who, when, words, the rest of their sentence)}: the tracked insertions and deletions still open in the document,
     each as one run of words. The same change made again on another day, or in another clause, is not the same."""
     out = set()
     for story in view.stories.values():
@@ -81,7 +82,11 @@ def _pending(view):
                 at.append(at[-1] + (a is None))
 
             def around(start, end):
-                return (" ".join(kept[:start].split()[-AROUND:]), " ".join(kept[end:].split()[:AROUND]))
+                before = kept[:start]
+                stops = [m.end() for m in SENTENCE_END.finditer(before)]
+                after = kept[end:]
+                stop = SENTENCE_END.search(after)
+                return (" ".join(before[stops[-1] if stops else 0:].split()), " ".join(after[:stop.end() if stop else len(after)].split()))
 
             run, who, first = "", None, 0
             dates = [_inserted_on(r) if a is not None else None for a, r in zip(p.inserted_by, p.runs or [None] * len(p.text))]
@@ -149,6 +154,25 @@ def _grown_from(version, copy):
     # with most of them word for word.
     lines, at = [line for line in version if line.strip()], iter(copy)
     return len(kept) >= GROWN_FROM_LINES and (all(line in at for line in lines) or _every_clause_kept(lines, copy))
+
+
+SAME_IDS = 3  # paragraphs at least: so few ids alike could be chance
+
+
+def _paragraph_ids(view):
+    """The ids Word gives the body's paragraphs, in order: None for a paragraph without one."""
+    story = view.stories.get("body")
+    return [p.element(story).get(W14 + "paraId") for p in story.paras] if story is not None else []
+
+
+def _same_paragraphs(version, copy):
+    """Does the copy keep every paragraph of the version, each under the id Word gave it, in order? Word keeps them
+    as people edit: a form filled in, with a schedule attached, is still that form."""
+    ours, theirs = _paragraph_ids(version) if version is not None else [], [k for k in _paragraph_ids(copy) if k]
+    if len(ours) < SAME_IDS or not all(ours) or len(set(ours)) != len(ours):
+        return False
+    at = iter(theirs)
+    return all(k in at for k in ours)
 
 
 def _every_clause_kept(version, copy):
@@ -229,7 +253,9 @@ def match_base(copy, versions) -> BaseMatch:
     rows = [(v, d, s, distance(target, texts[v], ordered=True)[0] if len(rows) > 1 else 0) for v, d, s, _ in rows]
     rows.sort(key=lambda row: (row[3], row[1]))
     candidates = [(version_id, similarity) for version_id, _, similarity, _ in rows]
-    if not rows or rows[0][2] < UNRELATED_BELOW and not _grown_from(texts[rows[0][0]], target) and not _grown_from(target, texts[rows[0][0]]):
+    closest = dict(versions).get(rows[0][0]) if rows else None
+    if not rows or rows[0][2] < UNRELATED_BELOW and not _grown_from(texts[rows[0][0]], target) and not _grown_from(target, texts[rows[0][0]]) \
+            and not _same_paragraphs(closest, copy):
         return BaseMatch("unrelated", None, candidates)
     twins = [(v, s) for v, _, s, _ in rows[1:] if texts[v] == texts[rows[0][0]]]
     if twins:  # the closest version has the same words as another

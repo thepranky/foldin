@@ -6,6 +6,9 @@ import re
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
+
+from lxml import etree
 
 from foldin.changes import (
     PLAIN,
@@ -70,6 +73,12 @@ class MergePlan:
 TWINS = {"bCs": "b", "iCs": "i", "szCs": "sz", "rFonts/hAnsi": "rFonts/ascii", "rFonts/hAnsiTheme": "rFonts/asciiTheme"}
 
 
+def _tracked_words(source_xml):
+    """[(who, words)] that a new clause's copy holds as inserted with tracking, in order."""
+    root = etree.fromstring(source_xml)
+    return [(mark.get(W + "author"), "".join(mark.itertext())) for mark in root.iter(W + "ins") if mark.getparent().tag != W + "rPr"]
+
+
 def _looks(settings):
     """Formatting as people see it: bold set for both scripts is the same bold as bold set for one."""
     new = {s.name: s.new for s in settings}
@@ -120,7 +129,8 @@ def _tell_apart(changesets):
                 # A line only this person has goes after the last line they share and before the next one.
                 taken = places.setdefault(gap, [])
                 later = min((p for p in taken if p > last), default=None)
-                place = (last + later) / 2 if later is not None else max(taken, default=last) + 1
+                # Exactly: halved some fifty times, a float can no longer tell two places apart.
+                place = Fraction(last + later, 2) if later is not None else max(taken, default=last) + 1
                 taken.append(place)
                 found = (len(rows), place)
                 rows.append((found[0], item.author, over, place))
@@ -605,8 +615,11 @@ def plan(current, changesets, inputs) -> MergePlan:
 
     def together(item):
         """A change several people made, in all their names: rejecting one person's changes must not take out a colleague's."""
-        others = [t.author for t in twins.get(_identity(item), [])]
+        twin_items = twins.get(_identity(item), [])
+        others = [t.author for t in twin_items]
         out = replace(item, author=joined_names([item.author, *others]))
+        if isinstance(item, ParaInsert) and twin_items and all(_tracked_words(t.source_xml) == _tracked_words(item.source_xml) for t in twin_items):
+            out = replace(out, marks_agree=bool(_tracked_words(item.source_xml)))
         if others and getattr(item, "struck", ()):  # each part that one person struck out, in the others' names too
             out = replace(out, struck=tuple((size, joined_names([who, *others]), when) for size, who, when in item.struck))
         return out

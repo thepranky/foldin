@@ -86,7 +86,7 @@ def _map(base, current):
     from foldin.structure import line_up
 
     pairings, before, names, added = {}, {}, {}, {}
-    for current_name, name in pair_stories(current, base):
+    for current_name, name in pair_stories(current, base, by_section=False):
         if current_name is None or name is None:
             continue
         names[name] = current_name
@@ -389,6 +389,10 @@ def _carry_others(out, changes, pairings, names, base, current):
                 continue
         if pairing is None:
             out.unplaced.append(replace(unplaced_change(item), story=names.get(item.story, item.story), para_key=None))
+        elif pairing.doubtful:
+            # The clause reads like others around a part only one version has: it can't be told which of them it is now.
+            out.unplaced.append(replace(unplaced_change(item), story=pairing.base.story, para_key=None,
+                                        detail="the clause reads like others nearby, so where it is now is unclear"))
         elif isinstance(item, (Format, NoteInsert)) and _in_struck_row(current, pairing.base.story, pairing.base.key):
             # The current version takes the whole row out with tracking: what is added to it would go out with it.
             out.unplaced.append(replace(unplaced_change(item), story=pairing.base.story, para_key=pairing.base.key,

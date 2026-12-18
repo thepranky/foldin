@@ -19,7 +19,7 @@ from functools import lru_cache
 
 from lxml import etree
 
-from foldin.reading import NOTES, W
+from foldin.reading import NOTES, W, control_name
 
 SIGNED = "Foldin"  # whose name the engine's own notes carry, unless the caller gives another
 
@@ -160,6 +160,8 @@ class ParaInsert:
     nth: int = 0
     # The copy is a combined draft, and its note says two people each added something here.
     noted: bool = False
+    # Every copy that adds it marks the same words as the same people's: they stay theirs.
+    marks_agree: bool = False
     # Other new wording that the current version has at this place, which this clashes with.
     beside: str = ""
     # A new row or table as it is laid out (``layout``): 100 under Price is not 100 under Limit.
@@ -728,12 +730,20 @@ def char_opcodes(a, b, was_a=None):
                     for tag, i1, i2, j1, j2 in _by_sentence(ta, tb, was_a and (lambda s, e: was_a(oa[s], oa[e])))], a)
 
 
-def _between_notes(b, c, nb, ib, nc, ic):
-    """``char_opcodes`` for two versions of a clause, compared between the note numbers both have, in the same order:
-    a note stays after the words it follows, and the words between two notes are compared with each other only."""
-    ours = {(n.kind, n.id): n.offset for n in getattr(b, "notes", ())}
-    shared = [(to_norm(ib, ours[n.kind, n.id]), to_norm(ic, n.offset)) for n in getattr(c, "notes", ()) if (n.kind, n.id) in ours]
-    if not shared or [x for x, _ in shared] != sorted(x for x, _ in shared) or len(shared) < 2:
+def _between_notes(b, c, nb, ib, nc, ic, said=None):
+    """``char_opcodes`` for two versions of a clause, compared between the notes both have, in the same order: a note
+    stays after the words it follows, and the words between two notes are compared with each other only.
+
+    A note is known by what it says (``said``: {(side, kind, id): words}): Word numbers them afresh when one is added."""
+    said = said or {}
+
+    def known(side, notes):
+        words = [said.get((side, n.kind, n.id)) for n in notes]
+        return {(n.kind, w): n.offset for n, w in zip(notes, words) if w and words.count(w) == 1}
+
+    ours, theirs = known(0, getattr(b, "notes", ())), known(1, getattr(c, "notes", ()))
+    shared = sorted((to_norm(ib, ours[k]), to_norm(ic, offset)) for k, offset in theirs.items() if k in ours)
+    if not shared or [y for _, y in shared] != sorted(y for _, y in shared) or len(shared) < 2:
         return char_opcodes(nb, nc)
     out, i, j = [], 0, 0
     for x, y in [*shared, (len(nb), len(nc))]:
@@ -1103,8 +1113,14 @@ def _sections_facing(base, copy):
     return out
 
 
-def pair_stories(base, copy):
+AROUND = 3  # words before a note's number that tell it from another note that says the same
+
+
+def pair_stories(base, copy, by_section=True):
     """[(base story name, copy story name)], with None for a story only one side has.
+
+    A reviewer edits what each section shows: with ``by_section``, a header saved again under another part's name
+    is still its section's. Without it, as for the current version, a part is the one with its words.
 
     Word renumbers footnotes when one is added, and may rename header parts, so
     notes are lined up by their words and order and never by id alone.
@@ -1131,6 +1147,11 @@ def pair_stories(base, copy):
             if ours == theirs and all(base.stories[n].slots == copy.stories[n].slots for n in ours):
                 out.extend(zip(ours, theirs))
                 continue
+            # Sections in place, the parts saved again under other names: each section's is the one it shows.
+            slots = [{view.stories[n].slots: n for n in names} for view, names in ((base, ours), (copy, theirs))]
+            if by_section and all(len(found) == len(names) and () not in found for found, names in zip(slots, (ours, theirs))) and slots[0].keys() == slots[1].keys():
+                out.extend((name, slots[1][key]) for key, name in slots[0].items())
+                continue
             # The sections show other parts now: one that reads word for word like one other only is that one.
             texts = [{n: "\n".join(p.text for p in view.stories[n].paras) for n in names} for view, names in ((base, ours), (copy, theirs))]
             counts = [Counter(t.values()) for t in texts]
@@ -1147,6 +1168,15 @@ def pair_stories(base, copy):
             continue
         rows = [[_Whole(n, "\n".join(p.text for p in view.stories[n].paras)) for n in names]
                 for view, names in ((base, ours), (copy, theirs))]
+        if kind in {"footnote", "endnote"}:
+            # Notes that say the same are told apart by the words their number follows.
+            repeated = {t for side in rows for t, n in Counter(w.text for w in side).items() if n > 1}
+            for view, side in zip((base, copy), rows):
+                holders = _note_holders(view)
+                for k, whole in enumerate(side):
+                    if whole.text in repeated and whole.name in holders:
+                        para, ref = holders[whole.name]
+                        side[k] = _Whole(whole.name, f"{whole.text}\n{' '.join(para.text[:ref.offset].split()[-AROUND:])}")
         for action, a, b in align(*rows):
             out.append((a.name if action != "insert" else None, b.name if b is not None else None))
     return out
@@ -1285,24 +1315,35 @@ def _at_kept_notes(base, copy, start, end, cs, ce):
 
 
 def _control_spans(para):
-    """[(content control id, start, end)] for the inline controls of a paragraph, empty ones included (at their place)."""
+    """[(content control id, start, end)] for the inline controls of a paragraph, empty ones included (at their place).
+    Of controls inside others, the innermost: the one around them holds its own words only between them."""
     runs = para.runs
     first = next((r for r in runs if r is not None), None)
     element = next(first.iterancestors(W + "p"), None) if first is not None else None
     if element is None:
         return []
     order = {node: k for k, node in enumerate(element.iter())}
+    # Once over the letters: the controls around each one's run, and where each run stands.
+    reach, around, places = {}, {}, []
+    for k, run in enumerate(runs):
+        if run is None:
+            continue
+        if run not in around:
+            around[run] = tuple(run.iterancestors(W + "sdt"))
+        for control in around[run]:
+            reach.setdefault(control, [k, k])[1] = k
+        places.append(order.get(run, -1))
     out = []
     for control in element.iter(W + "sdt"):
-        mark = control.find(f"{W}sdtPr/{W}id")
-        if mark is None or next(control.iterancestors(W + "p"), None) is not element or control.find(f"{W}sdtContent/{W}p") is not None:
+        name = control_name(control)
+        if (name is None or next(control.iterancestors(W + "p"), None) is not element or control.find(f"{W}sdtContent/{W}p") is not None
+                or control.find(f".//{W}sdtContent//{W}sdt") is not None):
             continue
-        inside = [k for k, r in enumerate(runs) if r is not None and control in r.iterancestors(W + "sdt")]
-        if inside:
-            out.append((mark.get(W + "val"), inside[0], inside[-1] + 1))
+        if control in reach:
+            out.append((name, reach[control][0], reach[control][1] + 1))
         else:
-            at = sum(1 for r in runs if r is not None and order.get(r, -1) < order[control])
-            out.append((mark.get(W + "val"), at, at))
+            at = bisect_left(places, order[control])  # the letters before it
+            out.append((name, at, at))
     return out
 
 
@@ -1443,8 +1484,7 @@ def _inline_control(para, start, end):
     found = set()
     for run in para.runs[start:end]:
         holder = next((a for a in run.iterancestors(W + "sdt", W + "p") if a.tag == W + "sdt"), None) if run is not None else None
-        mark = holder.find(f"{W}sdtPr/{W}id") if holder is not None else None
-        found.add(mark.get(W + "val") if mark is not None else None)
+        found.add(control_name(holder) if holder is not None else None)
     return found.pop() if len(found) == 1 else None
 
 
@@ -1788,6 +1828,8 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
     base_lists, paired, waiting = Counter(), [], []
     automatic = spacing = typography = 0
     holders = [_note_holders(view) for view in (base, copy)]
+    said = {(side, *name.split(":", 1)): normalize(" ".join(p.text for p in story.paras))[0]
+            for side, view in enumerate((base, copy)) for name, story in view.stories.items() if name.startswith(("footnote:", "endnote:"))}
     # A note whose reference was deleted with tracking is still in the file, but it is gone from the page.
     paired_stories = pair_stories(base, copy)
     as_copy = {a: b for a, b in paired_stories if a is not None and b is not None}
@@ -1958,7 +2000,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
             if step.action == "pair":
                 nb, ib = normalize(b.text)
                 nc, ic = normalize(c.text)
-                pairing = Pairing(b, c, nb, ib, nc, ic, _between_notes(b, c, nb, ib, nc, ic))
+                pairing = Pairing(b, c, nb, ib, nc, ic, _between_notes(b, c, nb, ib, nc, ic, said))
                 pairings[c.key] = pairing
                 looks = _Looks(base, base_story, b), _Looks(copy, copy_story, c)
                 found, skipped = _pair_edits(input, pairing, author, *looks)
@@ -2203,13 +2245,19 @@ def _existing_comments(base, copy, pairings):
     People write "Agreed." many times, so each base comment accounts for one
     comment in the copy. Prefer the same range, then the same paragraph, then any.
     """
+    def keyed(view):
+        """A reply is the same only under the same question."""
+        by_id = {c.id: c for c in view.comments}
+        return lambda c: (*_comment_key(c, None), _comment_key(by_id[c.parent_id], None) if c.parent_id in by_id else None)
+
+    key_of = [keyed(base), keyed(copy)]
     left = {}
     for comment in base.comments:
-        left.setdefault(_comment_key(comment, None), []).append(comment)
+        left.setdefault(key_of[0](comment), []).append(comment)
     found, moved, resolved = set(), {}, 0
     for scope in ("range", "paragraph", "any"):
         for comment in copy.comments:
-            rows = left.get(_comment_key(comment, None), [])
+            rows = left.get(key_of[1](comment), [])
             if comment.id in found:
                 continue
             pairing = pairings.get(comment.para_key)
@@ -2267,9 +2315,9 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
             # On words the copy changed: on those words, once they are written, not on the ones they replace.
             changed = normalize(pairing.base.text[start:end])[0] != normalize(text[comment.start:comment.end])[0]
             words = text[comment.start:comment.end] if (start == end or changed) and comment.start < comment.end and not comment.end_key else ""
-            # Starting part way through new words and ending on old ones: its start goes after the new words before
-            # it, and its end stays with the old words, which another copy may change.
-            part_new = words and start != end and _new_before(pairing, comment.start) and not _new_before(pairing, comment.end)
+            # Starting or ending part way through new words, with old ones between: that end goes after the new words
+            # before it, once they are written, and the old words stay its own, which another copy may change.
+            part_new = words and start != end and (_new_before(pairing, comment.start) or _new_before(pairing, comment.end))
             if part_new:
                 words = ""
             last = pairings.get(comment.end_key)
@@ -2284,7 +2332,8 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
                 report(pairing.base.story, pairing.base.key, "Comment range change", comment.text,
                        f"it runs on into a new clause, paragraph {para_index(comment.end_key) + 1}, and ends before it here")
             starts_after = _new_before(pairing, comment.start) if comment.end_key or part_new else ""
-            ends_after = _new_before(last, comment.end_offset) if comment.end_key and last is not None and ends_in else ""
+            ends_after = (_new_before(last, comment.end_offset) if comment.end_key and last is not None and ends_in
+                          else _new_before(pairing, comment.end) if part_new else "")
             out.append(NewComment(input, pairing.base.story, pairing.base.key, start, end, comment, parent_key, words,
                                   text[max(0, comment.start - 40):comment.start] if words else "", ends_in=ends_in,
                                   starts_after=starts_after, ends_after=ends_after, parent_para=parent_para))

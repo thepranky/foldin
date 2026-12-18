@@ -58,6 +58,7 @@ from foldin.reading import (
     W_NS,
     Archive,
     W,
+    control_name,
     find_path,
     read_docx,
     walk,
@@ -366,8 +367,7 @@ MARKS_BETWEEN = {W + name for name in ("bookmarkStart", "bookmarkEnd", "commentR
 def _into_control(wrapper, control):
     """New words written just outside the content control the copy has them in go inside it, at that end."""
     def ours(node):
-        mark = node.find(f"{W}sdtPr/{W}id") if node is not None and node.tag == W + "sdt" else None
-        return mark is not None and mark.get(W + "val") == control
+        return node is not None and node.tag == W + "sdt" and control_name(node) == control
 
     element = wrapper
     while element.getparent() is not None and element.getparent().tag != W + "p":
@@ -381,7 +381,7 @@ def _into_control(wrapper, control):
             elif element.getprevious() is None:
                 other.addprevious(element)
             else:
-                return
+                break  # between words of a control around its own: beside it, perhaps
             continue
         element = element.getparent()
     def empty(node):  # a control with no words of the current version in it, such as a blank qualifier, or a mark
@@ -1149,13 +1149,14 @@ class _Writer:
         etree.strip_attributes(element, W14 + "paraId", W14 + "textId")
         return element
 
-    def _track_runs(self, element, author, *, note_ref=None):
+    def _track_runs(self, element, author, *, note_ref=None, agree=False):
         for run in list(element.iter(W + "r")):
             who = run.attrib.pop(BY, None)
             if run.getparent().tag in REVISIONS or note_ref and run.find(note_ref) is not None:
                 continue
-            # A clause several people added is in all their names: rejecting one of them must not take out what the others wrote.
-            wrapper = self._revision("ins", who if who and len(self.owning) == 1 and sharers(author, [who]) is None else author)
+            # A clause several people added is in all their names: rejecting one of them must not take out what the others
+            # wrote. Unless each copy says the same about whose words are whose.
+            wrapper = self._revision("ins", who if who and (agree or len(self.owning) == 1 and sharers(author, [who]) is None) else author)
             run.addprevious(wrapper)
             wrapper.append(run)
 
@@ -1257,7 +1258,7 @@ class _Writer:
             if numbering is not None and not self._has_numbering(numbering.get(W + "val")):
                 properties = paragraph.find(W + "pPr")
                 properties.remove(properties.find(W + "numPr"))
-            self._track_runs(paragraph, item.author)
+            self._track_runs(paragraph, item.author, agree=item.marks_agree)
             self._mark_paragraph(paragraph, "ins", item.author)
         for row in [element] if element.tag == W + "tr" else list(element.iter(W + "tr")):
             self._mark_row(row, "ins", item.author)
