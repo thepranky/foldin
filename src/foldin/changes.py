@@ -764,9 +764,24 @@ def _all_new(para):
     return bool(para.text) and getattr(para, "original", None) == ""
 
 
+@lru_cache(maxsize=50_000)
+def _token_counts(text):
+    found = tokens(text)
+    return Counter(found), len(found)
+
+
 def _alike(a, b):
+    # The tokens two lines share bound how alike they can be: lines with too few in common aren't compared in full.
+    (count_a, size_a), (count_b, size_b) = _token_counts(a), _token_counts(b)
+    if size_a + size_b and 2 * sum((count_a & count_b).values()) < PAIR_SIMILARITY * (size_a + size_b):
+        return 0.0
     # Letters alone mislead: two unrelated sentences share many.
     return 0.0 if _unrelated(a, b) else similarity(a, b)
+
+
+def _between(found, low, high):
+    """The numbers in sorted ``found`` from ``low`` up to, not including, ``high``."""
+    return found[bisect_left(found, low):bisect_left(found, high)]
 
 
 def _best_pairs(old, new, last=(), never=()):
@@ -780,9 +795,15 @@ def _best_pairs(old, new, last=(), never=()):
     if len(old) * len(new) > EXACT_PAIRS or letters > EXACT_LETTERS:
         # Each old one is looked for a little way ahead only: as far as the two sides differ in length, and some.
         out, j, reach = {}, 0, LOOK_AHEAD + abs(len(new) - len(old))
+        # Only lines that share a token with this one can be alike enough: where each token is, in order.
+        holding = {}
+        for k, line in enumerate(new):
+            for token in set(tokens(line)) or {""}:
+                holding.setdefault(token, []).append(k)
         for i, text in enumerate(old):
             end = min(len(new), j + reach)
-            found = next(((k, score) for k in range(j, end) if k not in never and (score := _alike(text, new[k])) >= PAIR_SIMILARITY), None)
+            near = sorted({k for token in set(tokens(text)) or {""} for k in _between(holding.get(token, ()), j, end)})
+            found = next(((k, score) for k in near if k not in never and (score := _alike(text, new[k])) >= PAIR_SIMILARITY), None)
             if found is None:
                 continue
             # Clauses alike but for a number: the first one alike enough may be the neighbour of a new one, so a closer
