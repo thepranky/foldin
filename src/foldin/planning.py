@@ -602,7 +602,11 @@ def plan(current, changesets, inputs) -> MergePlan:
 
     def together(item):
         """A change several people made, in all their names: rejecting one person's changes must not take out a colleague's."""
-        return replace(item, author=joined_names([item.author, *(t.author for t in twins.get(_identity(item), []))]))
+        others = [t.author for t in twins.get(_identity(item), [])]
+        out = replace(item, author=joined_names([item.author, *others]))
+        if others and getattr(item, "struck", ()):  # each part that one person struck out, in the others' names too
+            out = replace(out, struck=tuple((size, joined_names([who, *others]), when) for size, who, when in item.struck))
+        return out
 
     # Nodes: plain edits and paragraph deletions, plus collisions already found against the current version.
     # A copy that is itself a combined draft holds both sides of a clash.

@@ -1356,7 +1356,10 @@ class _Writer:
         """The comment a reply belongs to, in the file already or written in this merge. Two places may hold the same
         comment, so the one where the reply is comes first."""
         there = [(c.para_key, c.start, c, _reach(c)) for c in self.view.comments if (c.author, normalize(c.text)[0]) == item.parent_key]
-        found = sorted([*self.written.get(item.parent_key, []), *there], key=lambda row: _nearness(row[0], row[1], item, row[3]))
+        # The same comment twice on the same words: the one with the paragraph id the copy gives is the one.
+        same_id = getattr(item, "parent_para", None)
+        found = sorted([*self.written.get(item.parent_key, []), *there],
+                       key=lambda row: (not (same_id and getattr(row[2], "para_id", None) == same_id), _nearness(row[0], row[1], item, row[3])))
         if not found:
             return None
         found = found[0][2]
@@ -1395,6 +1398,8 @@ class _Writer:
         self.written = {}  # (author, words) -> [(clause, start, paraId, end)] of the comments this merge adds
         self.on_new_words = []  # comments on words that are only there once the edits are written
         self.among_new_words = []  # (clause, offset, the new words before, markers): ends of ranges among them
+        if any(item.ref.parent_id is not None for item in self.plan.comments) and not self._uses_para_ids():
+            self._allow_para_ids()  # an older comments part: replies are linked by paragraph ids, so it takes them
         for item in sorted(self.plan.comments, key=lambda c: (c.input, c.ref.parent_id is not None, c.ref.id)):
             element = self._import_links(etree.fromstring(item.ref.element, parser=PARSER), item.ref.links, "word/comments.xml")
             self._fresh_ids(element)

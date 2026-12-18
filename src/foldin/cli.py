@@ -107,7 +107,9 @@ def _row(item, paras, copy_paras=None):
         change = unplaced_change(item, text[item.start:item.end] if isinstance(item, Edit) else "")
         kind = change.reason.removesuffix(f" by {item.author}").lower()
         words = "old" if isinstance(item, NoteDelete) else "new" if isinstance(item, NoteInsert) else "words"
-        return {"kind": kind, **row, words: change.wording, **({"detail": change.detail} if change.detail else {})}
+        # Where in the clause a new note goes: after which words.
+        place = {"after": text[:item.offset]} if isinstance(item, NoteInsert) else {}
+        return {"kind": kind, **row, words: change.wording, **place, **({"detail": change.detail} if change.detail else {})}
     if isinstance(item, Unsupported):
         return {"kind": item.description.lower(), **row, "words": item.wording, **({"detail": item.detail} if item.detail else {}), "can_be_merged": False}
     ref = item.ref

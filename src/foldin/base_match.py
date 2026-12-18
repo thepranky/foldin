@@ -59,6 +59,20 @@ def _paragraphs(view, *, accepted=False):
     return out
 
 
+def _pending(view):
+    """{(who, words)}: the tracked insertions and deletions still open in the document, each as one run of words."""
+    out = set()
+    for story in view.stories.values():
+        for p in story.paras:
+            run, who = "", None
+            for character, author in zip([*p.text, ""], [*p.inserted_by, None]):
+                if author != who and run.strip():
+                    out.add(("ins", who, normalize(run)[0]))
+                run, who = (run + character, who) if author == who else (character, author)
+            out.update(("del", span.author, normalize(span.text)[0]) for span in p.deleted if span.text.strip())
+    return {item for item in out if item[1] is not None}
+
+
 def _in_order(view, named=False):
     """The stories, headers and footers in the order of the sections that show them: a program may number their files afresh."""
     def place(item):
@@ -105,10 +119,28 @@ def _grown_from(version, copy):
     other way round, a schedule taken out.)"""
     kept = _words(" ".join(version))
     if len(kept) >= GROWN_FROM:
-        return _matched(kept, _words(" ".join(copy)))[1] >= GROWN_KEEPS * len(kept)
+        return _matched(kept, _words(" ".join(copy)))[1] >= GROWN_KEEPS * len(kept) or _every_clause_kept(version, copy)
     # A short version is grown from only if every line of it stands, word for word and in order, in the copy.
     lines, at = [line for line in version if line.strip()], iter(copy)
     return len(kept) >= GROWN_FROM_LINES and all(line in at for line in lines)
+
+
+def _every_clause_kept(version, copy):
+    """Is every clause of the version in the copy, in order, most of them word for word and the rest as edits of them
+    (as alike as two clauses that pair), with only more clauses besides: a schedule attached and a clause revised?"""
+    from foldin.changes import PAIR_SIMILARITY, similarity
+
+    whole = 0
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, version, copy, autojunk=False).get_opcodes():
+        if tag == "equal":
+            whole += i2 - i1
+        elif tag in {"delete", "replace"}:
+            at = j1
+            for clause in version[i1:i2]:  # each in turn, as an edit of one of the copy's clauses there
+                at = next((k + 1 for k in range(at, j2) if similarity(clause, copy[k]) >= PAIR_SIMILARITY), None)
+                if at is None:
+                    return False
+    return 2 * whole >= len(version)
 
 
 def distance(a, b, *, ordered=False):
@@ -132,6 +164,16 @@ def distance(a, b, *, ordered=False):
 
 
 def match_base(copy, versions) -> BaseMatch:
+    versions = list(versions)
+    # Changes the copy still has open that one version only also has open came with it: a redline sent out, with
+    # some of its changes accepted by the reviewer and the rest left, has been decided since in the current version.
+    open_here = _pending(copy)
+    if open_here and len(versions) > 1:
+        shared = [(len(open_here & _pending(version)), version_id) for version_id, version in versions]
+        most = max(n for n, _ in shared)
+        if most and sum(n == most for n, _ in shared) == 1:
+            chosen = next(v for n, v in shared if n == most)
+            return BaseMatch("match", chosen, [(chosen, 1.0)])
     target = _paragraphs(copy)
     rows, same = [], []
     texts = {}
@@ -154,9 +196,10 @@ def match_base(copy, versions) -> BaseMatch:
         return BaseMatch("ambiguous", None, same)
     if same:
         return BaseMatch("match", same[0][0], same)
-    # Two versions as near by their words: the one with them in the same order is nearer.
-    rows = [(v, d, s, distance(target, texts[v], ordered=True)[0] if sum(r[1] == d for r in rows) > 1 else 0) for v, d, s, _ in rows]
-    rows.sort(key=lambda row: row[1:4:2])
+    # The words in the same order come first: a version with the same words in another order ("day 80, night 40" for
+    # "day 40, night 80" all down a long tariff) is further off than one with a word or two changed.
+    rows = [(v, d, s, distance(target, texts[v], ordered=True)[0] if len(rows) > 1 else 0) for v, d, s, _ in rows]
+    rows.sort(key=lambda row: (row[3], row[1]))
     candidates = [(version_id, similarity) for version_id, _, similarity, _ in rows]
     if not rows or rows[0][2] < UNRELATED_BELOW and not _grown_from(texts[rows[0][0]], target) and not _grown_from(target, texts[rows[0][0]]):
         return BaseMatch("unrelated", None, candidates)
@@ -165,6 +208,6 @@ def match_base(copy, versions) -> BaseMatch:
         return BaseMatch("ambiguous", None, [candidates[0], *twins])
     if len(rows) > 1:
         between = distance(texts[rows[0][0]], texts[rows[1][0]])[0]
-        if rows[1][1] - rows[0][1] < CLOSE_CALL_SHARE * between and rows[1][3] == rows[0][3]:
+        if rows[1][3] - rows[0][3] < CLOSE_CALL_SHARE * between and abs(rows[1][1] - rows[0][1]) < CLOSE_CALL_SHARE * between:
             return BaseMatch("ambiguous", None, candidates[:2])
     return BaseMatch("match", rows[0][0], candidates)

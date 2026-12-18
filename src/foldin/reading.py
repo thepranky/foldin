@@ -361,7 +361,7 @@ def _parse(archive, name):
     return root
 
 
-def open_package(raw):
+def open_package(raw, need_main=True):
     if raw[:8] == OLE_SIGNATURE:
         # Password-protected .docx files and legacy .doc files are OLE containers.
         raise MergeError("unreadable", OLD_OR_LOCKED, 400)
@@ -369,7 +369,7 @@ def open_package(raw):
         archive = Archive(io.BytesIO(raw))
     except zipfile.BadZipFile as error:
         raise MergeError("not_word", NOT_WORD, 400) from error
-    if "word/document.xml" not in archive.namelist():
+    if need_main and "word/document.xml" not in archive.namelist():
         raise MergeError("not_word", NOT_WORD, 400)
     entries = archive.infolist()
     # ``Archive`` stops reading at each entry's declared size, so the declared sizes bound memory.
@@ -444,10 +444,49 @@ USUAL_PARTS = {kind: f"word/{kind}.xml" for kind in ("comments", "commentsExtend
                                                      "endnotes", "people", "numbering", "styles", "settings")}
 
 
+MAIN_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+
+
+def _usual_main(raw: bytes) -> bytes:
+    """The package with its main part, found through the package's own links, at word/document.xml."""
+    with open_package(raw, need_main=False) as archive:
+        names = archive.namelist()
+        if "word/document.xml" in names or "_rels/.rels" not in names:
+            return raw
+        top = _parse(archive, "_rels/.rels")
+        link = next((r for r in top if r.get("Type") == MAIN_TYPE and r.get("TargetMode") != "External"), None)
+        part = posixpath.normpath(link.get("Target", "").lstrip("/")) if link is not None else ""
+        if part not in names:
+            return raw
+        link.set("Target", "word/document.xml")
+        old_rels, new_rels = f"{posixpath.dirname(part)}/_rels/{posixpath.basename(part)}.rels", "word/_rels/document.xml.rels"
+        changed = {"_rels/.rels": etree.tostring(top, xml_declaration=True, encoding="UTF-8", standalone=True)}
+        if old_rels in names:
+            own = _parse(archive, old_rels)
+            for rel in own:  # its own links are relative to its folder: from word/, they say the same
+                target = rel.get("Target", "")
+                if rel.get("TargetMode") != "External" and target and not target.startswith("/"):
+                    rel.set("Target", posixpath.relpath(posixpath.normpath(posixpath.join(posixpath.dirname(part), target)), "word"))
+            changed[old_rels] = etree.tostring(own, xml_declaration=True, encoding="UTF-8", standalone=True)
+        if "[Content_Types].xml" in names:
+            types = _parse(archive, "[Content_Types].xml")
+            for node in types:
+                if node.get("PartName", "").lstrip("/") == part:
+                    node.set("PartName", "/word/document.xml")
+            changed["[Content_Types].xml"] = etree.tostring(types, xml_declaration=True, encoding="UTF-8", standalone=True)
+        renamed = {part: "word/document.xml", old_rels: new_rels}
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as package:
+            for entry in archive.infolist():
+                package.writestr(renamed.get(entry.filename, entry.filename), changed.get(entry.filename) or archive.read(entry.filename))
+        return out.getvalue()
+
+
 def usual_names(raw: bytes) -> bytes:
     """The package with its comments, notes, styles and the like under their usual names, found through the document's
     links. Unchanged if they have them already, or if it can't be read: reading it then says why."""
     try:
+        raw = _usual_main(raw)
         with open_package(raw) as archive:
             names = archive.namelist()
             rels = "word/_rels/document.xml.rels"

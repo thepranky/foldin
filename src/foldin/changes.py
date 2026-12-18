@@ -33,6 +33,7 @@ UNRELATED_SIMILARITY = 0.35
 SENTENCE_WORDS = 8
 # Compare every old paragraph of a changed stretch with every new one up to this many pairs.
 EXACT_PAIRS = 2500
+CLOSER_AHEAD = 3  # past it, how many clauses on are looked at for a closer match than the first alike enough
 EXACT_LETTERS = 1_500_000  # and as many letters compared in all: long clauses take as long as many short ones
 # Past that, how many new paragraphs beyond the length difference each old one is compared with.
 LOOK_AHEAD = 50
@@ -234,6 +235,8 @@ class NewComment:
     # its start, or before its end, which are only there once the edits are written.
     starts_after: str = ""
     ends_after: str = ""
+    # The paragraph id of that comment in the copy: of two alike comments on the same words, which one it is.
+    parent_para: str | None = None
 
 
 @dataclass(frozen=True)
@@ -778,9 +781,20 @@ def _best_pairs(old, new, last=(), never=()):
         # Each old one is looked for a little way ahead only: as far as the two sides differ in length, and some.
         out, j, reach = {}, 0, LOOK_AHEAD + abs(len(new) - len(old))
         for i, text in enumerate(old):
-            match = next((k for k in range(j, min(len(new), j + reach)) if k not in never and _alike(text, new[k]) >= PAIR_SIMILARITY), None)
-            if match is not None:
-                out[i], j = match, match + 1
+            end = min(len(new), j + reach)
+            found = next(((k, score) for k in range(j, end) if k not in never and (score := _alike(text, new[k])) >= PAIR_SIMILARITY), None)
+            if found is None:
+                continue
+            # Clauses alike but for a number: the first one alike enough may be the neighbour of a new one, so a closer
+            # one a little further on wins.
+            match, best = found
+            for k in range(match + 1, min(end, match + 1 + CLOSER_AHEAD)):
+                if best < 1 and k not in never and (score := _alike(text, new[k])) > best:
+                    match, best = k, score
+            # And the other way: a clause on this side, new here, that reads like the next one is left unpaired.
+            if best < 1 and any(_alike(old[i + d], new[match]) > best for d in range(1, CLOSER_AHEAD + 1) if i + d < len(old)):
+                continue
+            out[i], j = match, match + 1
         return out
     score = [[0.0 if j in never else _alike(a, b) for j, b in enumerate(new)] for a in old]
     worth = [[value * (0.1 if j in last else 1) for j, value in enumerate(row)] for row in score]
@@ -872,9 +886,9 @@ def _in_step(a, b, count_a, count_b):
             i, j = i + 1, j + 1
             continue
         gap = gap or (i, j)
-        if i < len(a) and a[i] not in count_b:
+        if i < len(a) and (a[i] not in count_b or j == len(b)):  # once one side has run out, the rest is the other's own
             i += 1
-        elif j < len(b) and b[j] not in count_a:
+        elif j < len(b) and (b[j] not in count_a or i == len(a)):
             j += 1
         else:
             return None  # a line on both sides is out of step
@@ -987,6 +1001,32 @@ class _Whole:
     text: str
 
 
+def _section_words(view):
+    body = view.stories.get("body")
+    if body is None:
+        return []
+    out, lines = [], []
+    for paragraph in body.root.iter(W + "p"):
+        lines.append("".join(t.text or "" for t in paragraph.iter(W + "t")))
+        if paragraph.find(f"{W}pPr/{W}sectPr") is not None:
+            out.append(normalize(" ".join(lines))[0].strip())
+            lines = []
+    out.append(normalize(" ".join(lines))[0].strip())
+    return out
+
+
+def _sections_facing(base, copy):
+    """{base section: copy section}, each found by its words, or else in order among those not found; or None."""
+    ours, theirs = _section_words(base), _section_words(copy)
+    if len(ours) != len(theirs) or len(ours) < 2:
+        return None
+    counts = Counter(ours), Counter(theirs)
+    out = {k: theirs.index(text) for k, text in enumerate(ours) if counts[0][text] == 1 and counts[1][text] == 1}
+    rest = [k for k in range(len(theirs)) if k not in out.values()]
+    out.update(zip([k for k in range(len(ours)) if k not in out], rest))
+    return out
+
+
 def pair_stories(base, copy):
     """[(base story name, copy story name)], with None for a story only one side has.
 
@@ -999,14 +1039,25 @@ def pair_stories(base, copy):
         ours = [n for n in base.stories if n.split(":")[0] == kind]
         theirs = [n for n in copy.stories if n.split(":")[0] == kind]
         if kind in {"header", "footer"}:
-            # One that reads word for word like one other only is that one, wherever its section has gone since.
+            # Sections moved since: each section's header faces the same section's, found by its words.
+            facing = _sections_facing(base, copy)
+            if facing is not None and any(k != v for k, v in facing.items()):
+                where = {frozenset(copy.stories[n].slots): n for n in theirs}
+                found = {n: where.get(frozenset((facing.get(s), k, t) for s, k, t in base.stories[n].slots)) for n in ours}
+                if all(found.values()) and len(set(found.values())) == len(theirs) == len(ours):
+                    out.extend(found.items())
+                    continue
+            # Sections in place, each part shown where it was: the same part is the same header, whatever it says now.
+            if ours == theirs and all(base.stories[n].slots == copy.stories[n].slots for n in ours):
+                out.extend(zip(ours, theirs))
+                continue
+            # The sections show other parts now: one that reads word for word like one other only is that one.
             texts = [{n: "\n".join(p.text for p in view.stories[n].paras) for n in names} for view, names in ((base, ours), (copy, theirs))]
             counts = [Counter(t.values()) for t in texts]
             by_text = {t: n for n, t in texts[1].items()}
             same = {n: by_text[t] for n, t in texts[0].items() if t.strip() and counts[0][t] == 1 and counts[1][t] == 1}
             out.extend(same.items())
             ours, theirs = [n for n in ours if n not in same], [n for n in theirs if n not in same.values()]
-            # Each other section's own header faces the same section's, whatever the parts are called.
             slots = [{view.stories[n].slots: n for n in names} for view, names in ((base, ours), (copy, theirs))]
             if all(len(found) == len(names) and () not in found for found, names in zip(slots, (ours, theirs))) and slots[0].keys() == slots[1].keys():
                 out.extend((name, slots[1][key]) for key, name in slots[0].items())
@@ -1129,7 +1180,8 @@ def _pair_edits(index, pairing, author, before, after):
             moved = _where_struck(base.text, copy.text, start, end, cs, ce, near)
             if base.text[moved[0]:moved[1]] == "".join(s.text for s in near):
                 spans = near
-        pieces = _by_control(base, copy, start, end, cs, ce)
+        others = [(to_raw(pairing.ib, len(base.text), o[1]), to_raw(pairing.ib, len(base.text), o[2])) for o in pairing.opcodes if o[0] != "equal"]
+        pieces = [part for piece in _by_control(base, copy, start, end, cs, ce, others) for part in _at_kept_notes(base, copy, *piece)]
         for piece in pieces:
             inside = spans if len(pieces) == 1 else [s for s in spans if piece[2] <= s.offset <= piece[3]]
             for start2, end2, cs2, ce2, spans2 in _tracked_pieces(base.text, copy, *piece, inside):
@@ -1137,30 +1189,81 @@ def _pair_edits(index, pairing, author, before, after):
     return edits, automatic
 
 
-def _controls(para, start, end):
-    """[(control id, start, end)]: the runs of ``para.text[start:end]`` that are in each inline content control, or none."""
+def _at_kept_notes(base, copy, start, end, cs, ce):
+    """A change with a note number the clause had already among its new words, in two: the words before the number go
+    before it, and the rest after it, as in the copy."""
+    had = {(n.kind, n.id): n.offset for n in getattr(base, "notes", ())}
+    for note in getattr(copy, "notes", ()):
+        at = had.get((note.kind, note.id))
+        if at is not None and cs < note.offset < ce and start <= at <= end:
+            return [(start, at, cs, note.offset), *_at_kept_notes(base, copy, at, end, note.offset, ce)]
+    return [(start, end, cs, ce)]
+
+
+def _control_spans(para):
+    """[(content control id, start, end)] for the inline controls of a paragraph, empty ones included (at their place)."""
+    runs = para.runs
+    first = next((r for r in runs if r is not None), None)
+    element = next(first.iterancestors(W + "p"), None) if first is not None else None
+    if element is None:
+        return []
+    order = {node: k for k, node in enumerate(element.iter())}
     out = []
-    for k in range(start, end):
-        run = para.runs[k] if k < len(para.runs) else None
-        holder = next((a for a in run.iterancestors(W + "sdt", W + "p") if a.tag == W + "sdt"), None) if run is not None else None
-        mark = holder.find(f"{W}sdtPr/{W}id") if holder is not None else None
-        name = mark.get(W + "val") if mark is not None else None
-        if out and out[-1][0] == name:
-            out[-1][2] = k + 1
+    for control in element.iter(W + "sdt"):
+        mark = control.find(f"{W}sdtPr/{W}id")
+        if mark is None or next(control.iterancestors(W + "p"), None) is not element or control.find(f"{W}sdtContent/{W}p") is not None:
+            continue
+        inside = [k for k, r in enumerate(runs) if r is not None and control in r.iterancestors(W + "sdt")]
+        if inside:
+            out.append((mark.get(W + "val"), inside[0], inside[-1] + 1))
         else:
-            out.append([name, k, k + 1])
+            at = sum(1 for r in runs if r is not None and order.get(r, -1) < order[control])
+            out.append((mark.get(W + "val"), at, at))
     return out
 
 
-def _by_control(base, copy, start, end, cs, ce):
-    """A change across several content controls, such as currency and amount side by side, one piece in each: when
-    the words before and after it are in the same controls, in the same order, on both sides, the new words of each
-    control replace that control's old words, and no others."""
-    ours, theirs = _controls(base, start, end), _controls(copy, cs, ce)
+def _by_control(base, copy, start, end, cs, ce, others=()):
+    """A change across the edges of content controls, such as a currency, an amount and the words after them rewritten
+    together, one piece in each control and one in the words between them: each control's new words replace its old
+    ones, and no others. ``others``: the base's other changed places, which the pieces must stay clear of."""
+    whole = [(start, end, cs, ce)]
+    ours, theirs = _control_spans(base), _control_spans(copy)
     names = [n for n, _, _ in ours]
-    if len(ours) < 2 or names != [n for n, _, _ in theirs] or None in names or len(set(names)) != len(names):
-        return [(start, end, cs, ce)]
-    return [(a, b, c, d) for (_, a, b), (_, c, d) in zip(ours, theirs)]
+    if not ours or names != [n for n, _, _ in theirs] or len(set(names)) != len(names):
+        return whole
+
+    def touched(spans, a, b):
+        return [k for k, (_, s, e) in enumerate(spans) if s <= b and e >= a and (s < e or a <= s <= b)]
+
+    hit = sorted(set(touched(ours, start, end)) | set(touched(theirs, cs, ce)))
+    inside_one = len(hit) == 1 and ours[hit[0]][1] <= start and end <= ours[hit[0]][2] and theirs[hit[0]][1] <= cs and ce <= theirs[hit[0]][2]
+    if not hit or inside_one:
+        return whole
+    # To the edges of each control it touches, on both sides: then the words of each are compared with its own.
+    lo, hi = min(start, ours[hit[0]][1]), max(end, ours[hit[-1]][2])
+    clo, chi = min(cs, theirs[hit[0]][1]), max(ce, theirs[hit[-1]][2])
+    if any(lo <= a < hi or lo < b <= hi for a, b in others if (a, b) != (start, end)):
+        return whole
+
+    def cut(spans, a, b):  # (name, start, end) for each control and each stretch between them
+        out, at = [], a
+        for k in hit:
+            name, s, e = spans[k]
+            out.append((None, at, s))
+            out.append((name, s, e))
+            at = e
+        out.append((None, at, b))
+        return out
+
+    pieces = []
+    for (_, a1, a2), (_, b1, b2) in zip(cut(ours, lo, hi), cut(theirs, clo, chi)):
+        while a1 < a2 and b1 < b2 and base.text[a1] == copy.text[b1]:  # what is the same at either end stays
+            a1, b1 = a1 + 1, b1 + 1
+        while a1 < a2 and b1 < b2 and base.text[a2 - 1] == copy.text[b2 - 1]:
+            a2, b2 = a2 - 1, b2 - 1
+        if a1 < a2 or b1 < b2:
+            pieces.append((a1, a2, b1, b2))
+    return pieces or whole
 
 
 def _add_edits(edits, index, pairing, author, before, after, start, end, cs, ce, spans):
@@ -1271,12 +1374,28 @@ def _tracked_pieces(old_text, copy, start, end, cs, ce, spans):
     whole = [(start, end, cs, ce, spans)]
     if not spans and all(a is None for a in copy.inserted_by[cs:ce]):
         return whole
-    at = {}
-    for span in spans:
-        at.setdefault(span.offset, []).append(span)
-    before = "".join(["".join(s.text for s in at.get(k, ())) + ("" if copy.inserted_by[k] else copy.text[k]) for k in range(cs, ce)])
-    before += "".join(s.text for s in at.get(ce, ()))
-    if before != old_text[start:end]:
+
+    def undone(spans, cs, ce):
+        at = {}
+        for span in spans:
+            at.setdefault(span.offset, []).append(span)
+        before = "".join(["".join(s.text for s in at.get(k, ())) + ("" if copy.inserted_by[k] else copy.text[k]) for k in range(cs, ce)])
+        return at, before + "".join(s.text for s in at.get(ce, ()))
+
+    at, before = undone(spans, cs, ce)
+    if before != old_text[start:end] and before.startswith(old_text[start:end]) and end > start:
+        # The comparison may stop part way through somebody's tracked change, "500 per unit" for "750 per unit" read as
+        # "500" for "750": to its end, the change may read true.
+        far = ce
+        while far < len(copy.text) and copy.inserted_by[far] is not None:
+            far += 1
+        wider = [s for s in copy.deleted if cs <= s.offset <= far]
+        at, before = undone(wider, cs, far)
+        people = {s.author for s in wider} | set(copy.inserted_by[cs:far])
+        if far == ce or old_text[start:start + len(before)] != before or len(people - {None}) < 2:  # only to tell people apart
+            return whole
+        end, ce, spans = start + len(before), far, wider
+    elif before != old_text[start:end]:
         return whole
     # Tracked changes side by side are one change, whoever made them: what each person did is told apart within it.
     # Characters nobody touched between them make them separate changes.
@@ -2003,6 +2122,7 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
             continue
         parent = by_id.get(comment.parent_id)
         parent_key = (parent.author, normalize(parent.text)[0]) if parent else None
+        parent_para = parent.para_id if parent else None
         if parent and comment.para_key is None:  # some programs leave out where a reply is: it's where the comment is
             comment = replace(comment, para_key=parent.para_key, start=parent.start, end=parent.end)
         pairing = pairings.get(comment.para_key)
@@ -2028,11 +2148,11 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
             ends_after = _new_before(last, comment.end_offset) if comment.end_key and last is not None and ends_in else ""
             out.append(NewComment(input, pairing.base.story, pairing.base.key, start, end, comment, parent_key, words,
                                   text[max(0, comment.start - 40):comment.start] if words else "", ends_in=ends_in,
-                                  starts_after=starts_after, ends_after=ends_after))
+                                  starts_after=starts_after, ends_after=ends_after, parent_para=parent_para))
             continue
         if comment.para_key in struck_at:  # on a clause this person took out: people say why
             para = base_paras[struck_at[comment.para_key]]
-            out.append(NewComment(input, para.story, para.key, 0, len(para.text), comment, parent_key, on_struck=True))
+            out.append(NewComment(input, para.story, para.key, 0, len(para.text), comment, parent_key, parent_para=parent_para, on_struck=True))
             continue
         # A comment on a new paragraph, or with no anchor, sits at the end of the paragraph before it.
         key = comment.para_key
@@ -2045,6 +2165,6 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
         if para is None:
             continue
         offset = len(para.text) if after else 0
-        out.append(NewComment(input, para.story, para.key, offset, offset, comment, parent_key))
+        out.append(NewComment(input, para.story, para.key, offset, offset, comment, parent_key, parent_para=parent_para))
     removed = sum(1 for c in base.comments if c.author != signed) - sum(1 for c in copy.comments if c.id in existing and c.author != signed)
     return out, max(0, removed), resolved
