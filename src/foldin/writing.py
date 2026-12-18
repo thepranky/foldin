@@ -358,6 +358,11 @@ def _remember_inserters(element):
                 run.set(BY, mark.get(W + "author"))
 
 
+# Marks with no width that can stand between new words and the control they go into.
+MARKS_BETWEEN = {W + name for name in ("bookmarkStart", "bookmarkEnd", "commentRangeStart", "commentRangeEnd", "permStart", "permEnd",
+                                       "proofErr")}
+
+
 def _into_control(wrapper, control):
     """New words written just outside the content control the copy has them in go inside it, at that end."""
     def ours(node):
@@ -379,11 +384,13 @@ def _into_control(wrapper, control):
                 return
             continue
         element = element.getparent()
-    def empty(node):  # a control with no words of the current version in it, such as a blank qualifier
+    def empty(node):  # a control with no words of the current version in it, such as a blank qualifier, or a mark
+        if node is not None and node.tag in MARKS_BETWEEN:
+            return True
         return node is not None and node.tag == W + "sdt" and not any(
             t.text for t in node.iter(W + "t") if not any(a.tag == W + "ins" for a in t.iterancestors()))
 
-    # Over empty controls beside it, which hold no words for it to come before or after.
+    # Over empty controls and marks beside it, such as a bookmark's start, which hold no words to come before or after.
     for step, put in ((lambda n: n.getnext(), lambda content: content.insert(0, element)),
                       (lambda n: n.getprevious(), lambda content: content.append(element))):
         node = step(element)

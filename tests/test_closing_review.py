@@ -108,7 +108,7 @@ class Rows(unittest.TestCase):
 HEADER = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"
 
 
-def sited(order, kit=None, passes="collection"):
+def sited(order, kit=None, passes="collection", says="{site} depot. Route all notices about hazardous goods to {owner}."):
     """A schedule for each depot in ``order``, each in its own section with its own header naming whom notices go to:
     Kit for ``kit``, Jo for the others."""
     lines = [P(f"Schedule for {site}") if k % 2 == 0 else P(f"Title passes upon {passes} of the goods from {site} depot.")
@@ -118,7 +118,7 @@ def sited(order, kit=None, passes="collection"):
     head, tail = template.split("<w:p>")[0], template.split("</w:p>")[-1]
     rels, types = parts["word/_rels/document.xml.rels"].decode(), parts["[Content_Types].xml"].decode()
     for n, site in enumerate(order, 1):
-        words = f"{site} depot. Route all notices about hazardous goods to {'Kit' if site == kit else 'Jo'}."
+        words = says.format(site=site, owner="Kit" if site == kit else "Jo")
         parts[f"word/header{n}.xml"] = f'{head}<w:p><w:r><w:t xml:space="preserve">{words}</w:t></w:r></w:p>{tail}'.encode()
         if n > 1:
             rels = rels.replace("</Relationships>", f'<Relationship Id="rIdHeader{n}" Type="{HEADER}" Target="header{n}.xml"/></Relationships>')

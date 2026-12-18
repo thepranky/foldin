@@ -9,6 +9,7 @@ change with a bubble. Changes to paragraphs removed since are unplaced.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import replace
 
 from lxml import etree
@@ -720,12 +721,16 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         first = edits[0]
         out.unplaced.append(Unplaced(changes.input, first.author, para.story, None, apply_edits(para.text, edits),
                                      "paragraph removed since"))
-    # A reply is the same only under the same comment.
+    # A reply is the same only under the same comment: of two alike, the one with the same paragraph id.
     by_id = {c.id: c for c in current.comments}
+    alike = Counter((c.author, normalize(c.text)[0]) for c in current.comments)
+
+    def which(key, para_id):
+        return (*key, para_id if alike[key] > 1 else None) if key else None
 
     def under(c):
         parent = by_id.get(c.parent_id)
-        return (parent.author, normalize(parent.text)[0]) if parent else None
+        return which((parent.author, normalize(parent.text)[0]), parent.para_id) if parent else None
 
     def reach(c):
         return (c.end_key, c.end_offset) if c.end_key else None
@@ -751,7 +756,8 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             same_words = on_words.get((pairing.base.key, comment.new_words, *said), []) if comment.new_words else []
             text = current_paras[pairing.base.key].text if same_words else ""
             same_words = [c for c in same_words if _ends_alike(text[:c.start], comment.words_after)]
-            same_words = [c for c in same_words if under(c) == comment.parent_key]
+            parent = which(comment.parent_key, comment.parent_para)
+            same_words = [c for c in same_words if under(c) == parent]
             ends_in = None
             if comment.ends_in and (last := pairings.get(comment.ends_in[0])) is not None and not last.doubtful:
                 ends_in = (last.base.key, last.base_position(comment.ends_in[1], end=True))
@@ -764,7 +770,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                     ends_in = (pairings[key].base.key, len(pairings[key].base.text))
                 out.unplaced.append(Unplaced(changes.input, comment.ref.author, pairing.base.story, pairing.base.key, comment.ref.text,
                                              f"Comment range change by {comment.ref.author}", "the last clause it was on has gone since"))
-            if (pairing.base.key, start, end, *said, comment.parent_key, ends_in) in there or same_words:
+            if (pairing.base.key, start, end, *said, parent, ends_in) in there or same_words:
                 out.duplicates += 1  # the current version already has this comment here
                 continue
             if comment.parent_key and comment.ref.parent_id not in new_ids and not any(

@@ -64,19 +64,36 @@ def _inserted_on(run):
     return next((a.get(W + "date") for a in run.iterancestors(W + "ins")), None) if run is not None else None
 
 
+AROUND = 3  # words on either side that place an open change in its clause
+
+
 def _pending(view):
-    """{(who, when, words)}: the tracked insertions and deletions still open in the document, each as one run of words.
-    The same change made again on another day is not the same."""
+    """{(who, when, words, the words around them)}: the tracked insertions and deletions still open in the document,
+    each as one run of words. The same change made again on another day, or in another clause, is not the same."""
     out = set()
     for story in view.stories.values():
         for p in story.paras:
-            run, who = "", None
+            if not p.deleted and not any(p.inserted_by):
+                continue
+            kept = "".join(c for c, a in zip(p.text, p.inserted_by) if a is None)  # the clause as it read before
+            at = [0]
+            for a in p.inserted_by:
+                at.append(at[-1] + (a is None))
+
+            def around(start, end):
+                return (" ".join(kept[:start].split()[-AROUND:]), " ".join(kept[end:].split()[:AROUND]))
+
+            run, who, first = "", None, 0
             dates = [_inserted_on(r) if a is not None else None for a, r in zip(p.inserted_by, p.runs or [None] * len(p.text))]
             for k, (character, author) in enumerate(zip([*p.text, ""], [*p.inserted_by, None])):
                 if author != who and run.strip():
-                    out.add(("ins", who, dates[k - 1], normalize(run)[0]))
-                run, who = (run + character, who) if author == who else (character, author)
-            out.update(("del", span.author, span.date, normalize(span.text)[0]) for span in p.deleted if span.text.strip())
+                    out.add(("ins", who, dates[k - 1], normalize(run)[0], around(at[first], at[k])))
+                if author == who:
+                    run += character
+                else:
+                    run, who, first = character, author, k
+            out.update(("del", span.author, span.date, normalize(span.text)[0], around(at[span.offset], at[span.offset]))
+                       for span in p.deleted if span.text.strip())
     return {item for item in out if item[1] is not None}
 
 
@@ -128,9 +145,10 @@ def _grown_from(version, copy):
     kept = _words(" ".join(version))
     if len(kept) >= GROWN_FROM:
         return _matched(kept, _words(" ".join(copy)))[1] >= GROWN_KEEPS * len(kept) or _every_clause_kept(version, copy)
-    # A short version is grown from only if every line of it stands, word for word and in order, in the copy.
+    # A short version is grown from only if every line of it stands in the copy, in order, word for word or edited
+    # with most of them word for word.
     lines, at = [line for line in version if line.strip()], iter(copy)
-    return len(kept) >= GROWN_FROM_LINES and all(line in at for line in lines)
+    return len(kept) >= GROWN_FROM_LINES and (all(line in at for line in lines) or _every_clause_kept(lines, copy))
 
 
 def _every_clause_kept(version, copy):

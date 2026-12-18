@@ -728,6 +728,26 @@ def char_opcodes(a, b, was_a=None):
                     for tag, i1, i2, j1, j2 in _by_sentence(ta, tb, was_a and (lambda s, e: was_a(oa[s], oa[e])))], a)
 
 
+def _between_notes(b, c, nb, ib, nc, ic):
+    """``char_opcodes`` for two versions of a clause, compared between the note numbers both have, in the same order:
+    a note stays after the words it follows, and the words between two notes are compared with each other only."""
+    ours = {(n.kind, n.id): n.offset for n in getattr(b, "notes", ())}
+    shared = [(to_norm(ib, ours[n.kind, n.id]), to_norm(ic, n.offset)) for n in getattr(c, "notes", ()) if (n.kind, n.id) in ours]
+    if not shared or [x for x, _ in shared] != sorted(x for x, _ in shared) or len(shared) < 2:
+        return char_opcodes(nb, nc)
+    out, i, j = [], 0, 0
+    for x, y in [*shared, (len(nb), len(nc))]:
+        if x < i or y < j:
+            return char_opcodes(nb, nc)
+        for tag, a1, a2, b1, b2 in char_opcodes(nb[i:x], nc[j:y]):
+            if out and out[-1][0] == tag == "equal":
+                out[-1] = ("equal", out[-1][1], a2 + i, out[-1][3], b2 + j)
+            else:
+                out.append((tag, a1 + i, a2 + i, b1 + j, b2 + j))
+        i, j = x, y
+    return out
+
+
 @dataclass
 class Pairing:
     """How one copy paragraph lines up with one base paragraph."""
@@ -790,6 +810,12 @@ def _alike(a, b):
         return 0.0
     # Letters alone mislead: two unrelated sentences share many.
     return 0.0 if _unrelated(a, b) else similarity(a, b)
+
+
+def _word_share(a, b):
+    """The share of their tokens two texts have in common, in any order."""
+    (ca, size_a), (cb, size_b) = _token_counts(a), _token_counts(b)
+    return 2 * sum((ca & cb).values()) / (size_a + size_b) if size_a + size_b else 1.0
 
 
 def _between(found, low, high):
@@ -1053,15 +1079,20 @@ def _sections_facing(base, copy):
     """{base section: copy section}, each found by its words, or else by the words most like its own, or else in order
     among those not found; or None."""
     ours, theirs = _section_words(base), _section_words(copy)
-    if len(ours) != len(theirs) or len(ours) < 2:
+    if len(ours) < 2 or len(theirs) < 2:
         return None
+    if len(ours) != len(theirs):
+        # A section added or taken out: the others line up by their words, like paragraphs.
+        found = {a.name: b.name for action, a, b in align([_Whole(k, t) for k, t in enumerate(ours)], [_Whole(k, t) for k, t in enumerate(theirs)])
+                 if action == "pair"}
+        return found if found else None
     counts = Counter(ours), Counter(theirs)
     out = {k: theirs.index(text) for k, text in enumerate(ours) if counts[0][text] == 1 and counts[1][text] == 1}
     # Reworded throughout since ("upon collection" now "upon release"): each faces the one most like it, if that one
     # is most like it in turn.
     left = [k for k in range(len(ours)) if k not in out]
     free = [k for k in range(len(theirs)) if k not in out.values()]
-    alike = {(i, j): similarity(ours[i], theirs[j]) for i in left for j in free}
+    alike = {(i, j): _word_share(ours[i], theirs[j]) for i in left for j in free}  # by the words they share: quick for many
     for i in left:
         j = max(free, key=lambda j: alike[i, j], default=None)
         if (j is not None and alike[i, j] >= PAIR_SIMILARITY and max(alike[k, j] for k in left) == alike[i, j]
@@ -1086,11 +1117,15 @@ def pair_stories(base, copy):
         if kind in {"header", "footer"}:
             # Sections moved since: each section's header faces the same section's, found by its words.
             facing = _sections_facing(base, copy)
-            if facing is not None and any(k != v for k, v in facing.items()):
+            if facing is not None and (any(k != v for k, v in facing.items()) or len(ours) != len(theirs)):
                 where = {frozenset(copy.stories[n].slots): n for n in theirs}
                 found = {n: where.get(frozenset((facing.get(s), k, t) for s, k, t in base.stories[n].slots)) for n in ours}
-                if all(found.values()) and len(set(found.values())) == len(theirs) == len(ours):
+                got = [v for v in found.values() if v is not None]
+                # Every header faces its section's, or is in a section only one side has.
+                if got and len(set(got)) == len(got) and all(
+                        v is not None or any(s not in facing for s, _, _ in base.stories[n].slots) for n, v in found.items()):
                     out.extend(found.items())
+                    out.extend((None, n) for n in theirs if n not in got)
                     continue
             # Sections in place, each part shown where it was: the same part is the same header, whatever it says now.
             if ours == theirs and all(base.stories[n].slots == copy.stories[n].slots for n in ours):
@@ -1445,21 +1480,39 @@ def _tracked_pieces(old_text, copy, start, end, cs, ce, spans):
     return _split_tracked(copy, at, start, cs, ce) or whole
 
 
-def _undone(copy, spans, cs, ce):
-    """Where each of ``spans`` is struck out, and copy.text[cs:ce] as it read before its tracked changes."""
+def _undone(copy, spans, cs, ce, by=None):
+    """Where each of ``spans`` is struck out, and copy.text[cs:ce] as it read before its tracked changes. ``by``: who
+    inserted each character, when not all of copy.inserted_by is to be undone."""
+    by = copy.inserted_by if by is None else by
     at = {}
     for span in spans:
         at.setdefault(span.offset, []).append(span)
-    before = "".join(["".join(s.text for s in at.get(k, ())) + ("" if copy.inserted_by[k] else copy.text[k]) for k in range(cs, ce)])
+    before = "".join(["".join(s.text for s in at.get(k, ())) + ("" if by[k] else copy.text[k]) for k in range(cs, ce)])
     return at, before + "".join(s.text for s in at.get(ce, ()))
 
 
-def _split_tracked(copy, at, start, cs, ce):
+def _runs_by(by, text):
+    """[(start, end, who)] for each run of characters one person inserted."""
+    out, k = [], 0
+    while k < len(by):
+        if by[k] is None:
+            k += 1
+            continue
+        end = k
+        while end < len(by) and by[end] == by[k]:
+            end += 1
+        out.append((k, end, by[k]))
+        k = end
+    return out
+
+
+def _split_tracked(copy, at, start, cs, ce, by=None):
     """copy.text[cs:ce], which reads as the base from ``start`` with its tracked changes undone, in one change for each
     run of tracked changes: (base start, base end, copy start, copy end, struck-out spans)."""
     # Tracked changes side by side are one change, whoever made them: what each person did is told apart within it.
     # Characters nobody touched between them make them separate changes.
     pieces, b, k = [], start, cs
+    by = copy.inserted_by if by is None else by
 
     def add(b1, b2, k1, k2, struck):
         last = pieces[-1] if pieces else None
@@ -1475,7 +1528,7 @@ def _split_tracked(copy, at, start, cs, ce):
             b += len(span.text)
         if k == ce:
             break
-        if copy.inserted_by[k] is None:
+        if by[k] is None:
             b, k = b + 1, k + 1
             continue
         add(b, b, k, k + 1, [])
@@ -1486,12 +1539,20 @@ def _split_tracked(copy, at, start, cs, ce):
 def _tracked_paragraph(base, copy):
     """The changes to a paragraph that differs from the base only by tracked changes two or more people made, each
     run of them on its own, or None. The comparison alone may join one person's change to the next."""
-    if getattr(base, "deleted", ()) or any(base.inserted_by) or not copy.deleted and not any(copy.inserted_by):
+    # The base's own changes still open are in the copy too: they are no part of what the copy changed.
+    open_ins = {(who, base.text[s:e]) for s, e, who in _runs_by(base.inserted_by, base.text)}
+    open_del = {(span.text, span.author) for span in getattr(base, "deleted", ())}
+    by = list(copy.inserted_by)
+    for s, e, who in _runs_by(copy.inserted_by, copy.text):
+        if (who, copy.text[s:e]) in open_ins:
+            by[s:e] = [None] * (e - s)
+    spans = [span for span in copy.deleted if (span.text, span.author) not in open_del]
+    if len(({s.author for s in spans} | set(by)) - {None}) < 2:
         return None
-    if len(({s.author for s in copy.deleted} | set(copy.inserted_by)) - {None}) < 2:
+    at, before = _undone(copy, spans, 0, len(copy.text), by)
+    if before != base.text:
         return None
-    at, before = _undone(copy, copy.deleted, 0, len(copy.text))
-    return _split_tracked(copy, at, 0, 0, len(copy.text)) if before == base.text else None
+    return _split_tracked(copy, at, 0, 0, len(copy.text), by)
 
 
 def _struck_beside(copy, start, end):
@@ -1897,7 +1958,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
             if step.action == "pair":
                 nb, ib = normalize(b.text)
                 nc, ic = normalize(c.text)
-                pairing = Pairing(b, c, nb, ib, nc, ic, char_opcodes(nb, nc))
+                pairing = Pairing(b, c, nb, ib, nc, ic, _between_notes(b, c, nb, ib, nc, ic))
                 pairings[c.key] = pairing
                 looks = _Looks(base, base_story, b), _Looks(copy, copy_story, c)
                 found, skipped = _pair_edits(input, pairing, author, *looks)
@@ -2206,6 +2267,11 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
             # On words the copy changed: on those words, once they are written, not on the ones they replace.
             changed = normalize(pairing.base.text[start:end])[0] != normalize(text[comment.start:comment.end])[0]
             words = text[comment.start:comment.end] if (start == end or changed) and comment.start < comment.end and not comment.end_key else ""
+            # Starting part way through new words and ending on old ones: its start goes after the new words before
+            # it, and its end stays with the old words, which another copy may change.
+            part_new = words and start != end and _new_before(pairing, comment.start) and not _new_before(pairing, comment.end)
+            if part_new:
+                words = ""
             last = pairings.get(comment.end_key)
             ends_in = (last.base.key, last.base_position(comment.end_offset, end=True)) if last is not None and last.base.story == pairing.base.story else None
             if comment.end_key and last is None:
@@ -2217,7 +2283,7 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
                     ends_in = (pairings[key].base.key, len(pairings[key].base.text))
                 report(pairing.base.story, pairing.base.key, "Comment range change", comment.text,
                        f"it runs on into a new clause, paragraph {para_index(comment.end_key) + 1}, and ends before it here")
-            starts_after = _new_before(pairing, comment.start) if comment.end_key else ""
+            starts_after = _new_before(pairing, comment.start) if comment.end_key or part_new else ""
             ends_after = _new_before(last, comment.end_offset) if comment.end_key and last is not None and ends_in else ""
             out.append(NewComment(input, pairing.base.story, pairing.base.key, start, end, comment, parent_key, words,
                                   text[max(0, comment.start - 40):comment.start] if words else "", ends_in=ends_in,
@@ -2239,5 +2305,5 @@ def _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed,
             continue
         offset = len(para.text) if after else 0
         out.append(NewComment(input, para.story, para.key, offset, offset, comment, parent_key, parent_para=parent_para))
-    removed = sum(1 for c in base.comments if c.author != signed) - sum(1 for c in copy.comments if c.id in existing and c.author != signed)
+    removed = sum(1 for c in base.comments if not ours(c, signed)) - sum(1 for c in copy.comments if c.id in existing and not ours(c, signed))
     return out, max(0, removed), resolved
