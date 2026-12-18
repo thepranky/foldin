@@ -215,6 +215,23 @@ def distance(a, b, *, ordered=False):
     return differ, total
 
 
+def _kept_from(a, b, copy):
+    """(places where versions ``a`` and ``b`` differ and the copy has a's paragraph word for word, and b's).
+
+    A copy is one version with its reviewer's changes on top. Where the two versions read differently, a paragraph the
+    copy has exactly as one of them has it came from that one; the reviewer's own rewrites match neither.
+    """
+    have, in_a, in_b = Counter(copy), Counter(a), Counter(b)
+    ours = theirs = 0
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        # More times in the copy than the other version has it: a heading said in every section is no sign.
+        ours += sum(1 for p in set(a[i1:i2]) - set(b[j1:j2]) if p.strip() and have[p] > in_b[p])
+        theirs += sum(1 for p in set(b[j1:j2]) - set(a[i1:i2]) if p.strip() and have[p] > in_a[p])
+    return ours, theirs
+
+
 def match_base(copy, versions) -> BaseMatch:
     versions = list(versions)
     # Changes the copy still has open that one version only also has open came with it: a redline sent out, with
@@ -261,6 +278,11 @@ def match_base(copy, versions) -> BaseMatch:
     if twins:  # the closest version has the same words as another
         return BaseMatch("ambiguous", None, [candidates[0], *twins])
     if len(rows) > 1:
+        ours, theirs = _kept_from(texts[rows[0][0]], texts[rows[1][0]], target)
+        if theirs and not ours:
+            # The nearer version by count, but where the two differ the copy keeps only the other one's words: a
+            # reviewer who rewrote or cut a lot of the other one, or who undid this one's changes. Not to be guessed.
+            return BaseMatch("ambiguous", None, candidates[:2])
         between = distance(texts[rows[0][0]], texts[rows[1][0]])[0]
         if rows[1][3] - rows[0][3] < CLOSE_CALL_SHARE * between and abs(rows[1][1] - rows[0][1]) < CLOSE_CALL_SHARE * between:
             return BaseMatch("ambiguous", None, candidates[:2])

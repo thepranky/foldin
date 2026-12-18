@@ -41,6 +41,7 @@ from foldin.changes import (
     collision_versions,
     joined_names,
     normalize,
+    para_index,
     sharers,
     styles_on_words,
     unplaced_change,
@@ -339,8 +340,13 @@ class _Paragraph:
                 anchor = self.out_of_link(anchor)
             following = anchor.getnext()
             skip = past_note if not isinstance(past_note, bool) else len(self.p) if past_note else 0  # how many notes to go past
-            while skip and following is not None and next(following.iter(*NOTES), None) is not None:
-                anchor, following, skip = following, following.getnext(), skip - 1
+            while skip and following is not None:
+                note = following
+                while note is not None and _no_width(note):  # such as where a comment ends, before the number
+                    note = note.getnext()
+                if note is None or next(note.iter(*NOTES), None) is None:
+                    break
+                anchor, following, skip = note, note.getnext(), skip - 1
             for element in reversed(elements):
                 anchor.addnext(element)
             return
@@ -362,6 +368,13 @@ def _remember_inserters(element):
 # Marks with no width that can stand between new words and the control they go into.
 MARKS_BETWEEN = {W + name for name in ("bookmarkStart", "bookmarkEnd", "commentRangeStart", "commentRangeEnd", "permStart", "permEnd",
                                        "proofErr")}
+
+
+def _no_width(node):
+    """A mark, or a run holding only a comment's reference: nothing a reader sees between words."""
+    if node.tag in MARKS_BETWEEN:
+        return True
+    return node.tag == W + "r" and len(node) > 0 and all(child.tag in {W + "rPr", W + "commentReference"} for child in node)
 
 
 def _into_control(wrapper, control):
@@ -712,6 +725,23 @@ class _Writer:
                 unplaced.extend(self._unplaced_for(m, "open tracked change") for m in collision.members if not done(m))
             else:
                 collisions.append(collision)
+        # A clause split in two: its first part goes in as a new clause and is cut from the old one. Left out of the old
+        # one for an open change there, it is left out as a new clause too, not put in twice.
+        cut, kept = {}, set(map(id, placed))
+        for item in self.plan.placed:
+            if isinstance(item, Edit) and id(item) not in kept and item.start < item.end and not item.text:
+                para = self.paras.get(item.para_key)
+                if para is not None:
+                    cut.setdefault(item.input, []).append((item.para_key, normalize(para.text[item.start:item.end])[0]))
+
+        def half(item):
+            return isinstance(item, ParaInsert) and any(
+                normalize(item.text)[0] == words and words.strip()
+                and item.story == key.rsplit(":", 1)[0] and para_index(key) - para_index(item.after_key) in ((0, -1) if item.before else (0, 1))  # just before or after it
+                for key, words in cut.get(item.input, ()))
+
+        unplaced += [Unplaced(i.input, i.author, i.story, i.after_key, i.text, "open tracked change") for i in placed if half(i)]
+        placed = [i for i in placed if not half(i)]
         self.plan.placed, self.plan.collisions, self.plan.unplaced = placed, collisions, unplaced
 
     # Text changes -----------------------------------------------------

@@ -1295,11 +1295,19 @@ def _pair_edits(index, pairing, author, before, after):
             if base.text[moved[0]:moved[1]] == "".join(s.text for s in near):
                 spans = near
         others = [(to_raw(pairing.ib, len(base.text), o[1]), to_raw(pairing.ib, len(base.text), o[2])) for o in pairing.opcodes if o[0] != "equal"]
-        pieces = [part for piece in _by_control(base, copy, start, end, cs, ce, others) for part in _at_kept_notes(base, copy, *piece)]
-        for piece in pieces:
-            inside = spans if len(pieces) == 1 else [s for s in spans if piece[2] <= s.offset <= piece[3]]
+        around, opened = _around_open(base, copy, start, end, cs, ce)
+        first = len(edits)
+        pieces = [part for side in around for piece in _by_control(base, copy, *side, others) for part in _at_kept_notes(base, copy, *piece)]
+        if len(around) > 1:
+            spans = [s for s in copy.deleted if any(c1 <= s.offset <= c2 for _, _, c1, c2 in around) and (s.text, s.author) not in pending]
+        for piece, inside in zip(pieces, _spans_of(base.text, pieces, spans)):
             for start2, end2, cs2, ce2, spans2 in _tracked_pieces(base.text, copy, *piece, inside):
                 _add_edits(edits, index, pairing, author, before, after, start2, end2, cs2, ce2, spans2)
+        if opened is not None and opened != author:
+            # Words typed beside or among words somebody else put in and nobody has accepted yet are the copy's own,
+            # whoever Word says inserted them: that person's words are those the current version has open already.
+            edits[first:] = [replace(e, author=author, date=None, origin="untracked") if e.author == opened and e.text and e.origin == "tracked" else e
+                             for e in edits[first:]]
     return edits, automatic
 
 
@@ -1344,6 +1352,83 @@ def _control_spans(para):
         else:
             at = bisect_left(places, order[control])  # the letters before it
             out.append((name, at, at))
+    return out
+
+
+def _around_open(base, copy, start, end, cs, ce):
+    """A change beside or around words somebody inserted with tracking that the current version still has open, and the
+    copy still has the same: the comparison may read them as taken out and put in again. They stay where they are, and
+    the change is what is on either side of them."""
+    def runs(view, a, b):  # [(start, end, who)] of each run of tracked words that touches a to b, its spaces left out
+        by, text = view.inserted_by, view.text
+        lo, hi = a, b  # past the spaces on either side, and one more
+        while lo > 0 and text[lo - 1].isspace():
+            lo -= 1
+        while hi < len(text) and text[hi].isspace():
+            hi += 1
+        lo, hi = max(0, lo - 1), min(len(by), hi + 1)
+        while lo > 0 and by[lo - 1] is not None and by[lo - 1] == by[lo]:
+            lo -= 1
+        while 0 < hi < len(by) and by[hi] is not None and by[hi] == by[hi - 1]:
+            hi += 1
+        out = []
+        for s, e, who in _runs_by(by[lo:hi], text[lo:hi]):
+            words = text[lo + s:lo + e]
+            if words.strip():
+                first = lo + s + len(words) - len(words.lstrip())
+                out.append((first, first + len(words.strip()), who))
+        return out
+
+    if not runs(base, start, end):
+        return [(start, end, cs, ce)], None
+    # As far as the open words beside the change reach, where the copy reads the same there.
+    for s, e, _ in runs(base, start, end):
+        if s < start <= cs and base.text[s:start] == copy.text[cs - (start - s):cs]:
+            cs, start = cs - (start - s), s
+        if e > end and base.text[end:e] == copy.text[ce:ce + (e - end)]:
+            ce, end = ce + (e - end), e
+    # The same open words in the copy, perhaps with more typed among them: those are the copy's own.
+    found = [(s, e, c1 + at, c1 + at + e - s, who) for s, e, who in runs(base, start, end) if start <= s and e <= end
+             for c1, c2, who2 in runs(copy, cs, ce) if who2 == who and cs <= c1 and c2 <= ce
+             and copy.text[c1:c2].count(base.text[s:e]) == 1 and (at := copy.text[c1:c2].find(base.text[s:e])) >= 0]
+    if len(found) != 1:
+        return [(start, end, cs, ce)], None
+    s, e, c1, c2, who = found[0]
+    out = []
+    for a1, a2, b1, b2 in ((start, s, cs, c1), (e, end, c2, ce)):
+        while a1 < a2 and b1 < b2 and base.text[a1] == copy.text[b1]:  # what is the same at either end stays
+            a1, b1 = a1 + 1, b1 + 1
+        while a1 < a2 and b1 < b2 and base.text[a2 - 1] == copy.text[b2 - 1]:
+            a2, b2 = a2 - 1, b2 - 1
+        by = base.inserted_by
+        if b1 == b2:  # taken out: by the same words a step along, clear of the open words, if they are among them
+            while 0 < a1 and any(by[a1:a2]) and by[a1 - 1] is None and base.text[a1 - 1] == base.text[a2 - 1] and by[a2 - 1] is not None:
+                a1, a2, b1, b2 = a1 - 1, a2 - 1, b1 - 1, b2 - 1
+        if a1 == a2:  # put in among the open words: the same words a step back, before them
+            while 0 < a1 < len(by) and by[a1 - 1] is not None and by[a1] == by[a1 - 1] and b1 > 0 and copy.text[b1 - 1] == copy.text[b2 - 1]:
+                a1, a2, b1, b2 = a1 - 1, a2 - 1, b1 - 1, b2 - 1
+        if a1 < a2 or b1 < b2:
+            out.append((a1, a2, b1, b2))
+    return out, who
+
+
+def _spans_of(old, pieces, spans):
+    """The struck-out spans of each piece of a change. Struck words all sit at one place in the copy, so the place alone
+    does not say which piece they belong to: in order, each piece takes the spans that spell its own words."""
+    if len(pieces) == 1:
+        return [spans]
+    near = [[s for s in spans if piece[2] <= s.offset <= piece[3]] for piece in pieces]
+    out, k = [], 0
+    for (a1, a2, _, _), inside in zip(pieces, near):
+        took, j = [], k
+        while j < len(spans) and len("".join(s.text for s in took)) < a2 - a1:
+            took.append(spans[j])
+            j += 1
+        if took and "".join(s.text for s in took) == old[a1:a2] and all(s in inside for s in took):
+            out.append(took)
+            k = j
+        else:
+            out.append(inside)
     return out
 
 
