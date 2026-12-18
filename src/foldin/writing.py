@@ -379,10 +379,19 @@ def _into_control(wrapper, control):
                 return
             continue
         element = element.getparent()
-    if ours(element.getnext()) and element.getnext().find(W + "sdtContent") is not None:
-        element.getnext().find(W + "sdtContent").insert(0, element)
-    elif ours(element.getprevious()) and element.getprevious().find(W + "sdtContent") is not None:
-        element.getprevious().find(W + "sdtContent").append(element)
+    def empty(node):  # a control with no words of the current version in it, such as a blank qualifier
+        return node is not None and node.tag == W + "sdt" and not any(
+            t.text for t in node.iter(W + "t") if not any(a.tag == W + "ins" for a in t.iterancestors()))
+
+    # Over empty controls beside it, which hold no words for it to come before or after.
+    for step, put in ((lambda n: n.getnext(), lambda content: content.insert(0, element)),
+                      (lambda n: n.getprevious(), lambda content: content.append(element))):
+        node = step(element)
+        while empty(node) and not ours(node):
+            node = step(node)
+        if ours(node) and node.find(W + "sdtContent") is not None:
+            put(node.find(W + "sdtContent"))
+            return
 
 
 def _out_of_control(wrapper):
@@ -947,7 +956,7 @@ class _Writer:
         else:
             self._delete_all(paragraph, length, item.author, item.date)
         self.delete_notes(list(element.iter(*NOTES)), item.author, item.date)
-        self._mark_paragraph(element, "del", item.author)
+        self._mark_paragraph(element, "del", item.mark or item.author)
 
     def _delete_all(self, paragraph, length, author, date):
         """Strike out a whole clause, with its fields and symbols. Pictures, notes and comments have their own rules."""

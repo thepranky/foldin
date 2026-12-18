@@ -59,17 +59,24 @@ def _paragraphs(view, *, accepted=False):
     return out
 
 
+def _inserted_on(run):
+    """The date of the tracked insertion that holds ``run``, or None."""
+    return next((a.get(W + "date") for a in run.iterancestors(W + "ins")), None) if run is not None else None
+
+
 def _pending(view):
-    """{(who, words)}: the tracked insertions and deletions still open in the document, each as one run of words."""
+    """{(who, when, words)}: the tracked insertions and deletions still open in the document, each as one run of words.
+    The same change made again on another day is not the same."""
     out = set()
     for story in view.stories.values():
         for p in story.paras:
             run, who = "", None
-            for character, author in zip([*p.text, ""], [*p.inserted_by, None]):
+            dates = [_inserted_on(r) if a is not None else None for a, r in zip(p.inserted_by, p.runs or [None] * len(p.text))]
+            for k, (character, author) in enumerate(zip([*p.text, ""], [*p.inserted_by, None])):
                 if author != who and run.strip():
-                    out.add(("ins", who, normalize(run)[0]))
+                    out.add(("ins", who, dates[k - 1], normalize(run)[0]))
                 run, who = (run + character, who) if author == who else (character, author)
-            out.update(("del", span.author, normalize(span.text)[0]) for span in p.deleted if span.text.strip())
+            out.update(("del", span.author, span.date, normalize(span.text)[0]) for span in p.deleted if span.text.strip())
     return {item for item in out if item[1] is not None}
 
 
@@ -110,6 +117,7 @@ def _shares_a_word(a, b):
 
 
 GROWN_KEEPS = 0.9  # a copy that keeps this share of a version's words, in order, grew from it
+EDITED_KEEPS = 0.8  # or this share, when every clause of the version is in the copy, kept or edited
 GROWN_FROM = 20  # words: fewer say too little
 GROWN_FROM_LINES = 8  # words: a shorter version kept whole is still too little
 
@@ -126,8 +134,9 @@ def _grown_from(version, copy):
 
 
 def _every_clause_kept(version, copy):
-    """Is every clause of the version in the copy, in order, most of them word for word and the rest as edits of them
-    (as alike as two clauses that pair), with only more clauses besides: a schedule attached and a clause revised?"""
+    """Is every clause of the version in the copy, in order, word for word or as edits of them (as alike as two clauses
+    that pair), with only more clauses besides, and most of them whole or most of the words kept: a schedule attached
+    and a clause or two revised?"""
     from foldin.changes import PAIR_SIMILARITY, similarity
 
     whole = 0
@@ -140,7 +149,8 @@ def _every_clause_kept(version, copy):
                 at = next((k + 1 for k in range(at, j2) if similarity(clause, copy[k]) >= PAIR_SIMILARITY), None)
                 if at is None:
                     return False
-    return 2 * whole >= len(version)
+    kept = _words(" ".join(version))
+    return 2 * whole >= len(version) or _matched(kept, _words(" ".join(copy)))[1] >= EDITED_KEEPS * len(kept)
 
 
 def distance(a, b, *, ordered=False):

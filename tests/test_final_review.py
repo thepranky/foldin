@@ -266,7 +266,7 @@ class TrackedInCopy(unittest.TestCase):
         self.assertEqual(reject(result.docx, "Ben"), [left + "600" + right])
         self.assertEqual(reject(result.docx, "Anne"), [left + "5000" + right])
 
-    def test_a_clause_one_person_struck_and_another_closed_up_is_the_first_ones(self):
+    def test_a_clause_one_person_struck_and_another_closed_up_reads_as_the_copy_without_either(self):
         from tests.test_third_review import gone, para
 
         lines = ["Schedule for Lake", "The minimum charge is GBP 750.", "Lake invoices."]
@@ -280,8 +280,10 @@ class TrackedInCopy(unittest.TestCase):
         old = list(root.iter(W + "p"))[1]
         new = etree.fromstring(f'<w:body xmlns:w="{W[1:-1]}">{para(gone(lines[1], "Cara"), mark="del", who="Ben")}</w:body>')[0]
         old.getparent().replace(old, new)
-        result = merge(base, put(base, D, root))
-        self.assertEqual(reject_marks(result.docx, "Cara"), lines)
+        copy = put(base, D, root)
+        result = merge(base, copy)
+        for who in ("Cara", "Ben"):  # the words are Cara's to take out, and the paragraph mark Ben's
+            self.assertEqual(reject_marks(result.docx, who), reject_marks(copy, who))
 
     def test_words_three_people_added_at_one_point_keep_their_order(self):
         from foldin import MergeInput, combine

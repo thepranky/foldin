@@ -43,7 +43,7 @@ from foldin.changes import (
     unplaced_change,
 )
 from foldin.formatting import describe
-from foldin.reading import W
+from foldin.reading import DELETIONS, W
 
 SENTENCE_END = re.compile(r"[.!?;:]\s+")
 
@@ -536,6 +536,16 @@ def _carry_moved(out, gone, changes, base, base_paras, added, current):
         out.unplaced.extend(_unlike(mine[1], block, current))  # its footnotes and formatting too
 
 
+def _note_struck(view, story):
+    """Is ``story`` a note whose number the document only has struck out with tracking?"""
+    kind, _, number = story.partition(":")
+    if kind not in {"footnote", "endnote"}:
+        return False
+    refs = [ref for name, s in view.stories.items() if name.split(":")[0] not in {"footnote", "endnote"} and s.root is not None
+            for ref in s.root.iter(f"{W}{kind}Reference") if ref.get(W + "id") == number]
+    return bool(refs) and all(any(a.tag in DELETIONS for a in ref.iterancestors()) for ref in refs)
+
+
 def _drop_returns(out, paras, current):
     """Leave a clause alone that would be struck out and put back on the same spot: the current version has it there already."""
     def gap(key):
@@ -637,6 +647,11 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             # The clause reads like others around a part only one version has: it can't be told which of them it is now.
             out.unplaced.append(Unplaced(changes.input, item.author, now.story, None, apply_edits(pairing.copy.text, [item]) if isinstance(item, Edit) else pairing.copy.text,
                                          f"Change by {item.author}", "the clause reads like others nearby, so where it is now is unclear"))
+            continue
+        if isinstance(item, (Edit, ParaDelete)) and _note_struck(current, now.story):
+            # The current version takes the note's number out with tracking: the change would go out with it.
+            out.unplaced.append(Unplaced(changes.input, item.author, now.story, None, apply_edits(pairing.copy.text, [item]) if isinstance(item, Edit) else pairing.copy.text,
+                                         f"Change by {item.author}", "the current version deletes this note's number with tracking"))
             continue
         regions = _regions(pairing)
         if isinstance(item, ParaDelete):

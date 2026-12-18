@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass, field, replace
 
 from foldin.changes import (
@@ -542,15 +543,17 @@ def _same_spot(changesets, paras):
                 changes.edits[position] = replace(item, after_key=key)
 
 
-def _once(comments, inputs):
-    """A copy made from a colleague's copy holds their comments too: keep each comment once."""
+def _once(comments, inputs, current=None):
+    """A copy made from a colleague's copy holds their comments too: keep each comment once. Replies to two comments
+    alike in the current version, by the same person and saying the same, are told apart by which of them they answer."""
+    alike = Counter((c.author, normalize(c.text)[0]) for c in getattr(current, "comments", ()))
     out, kept = [], {}
     for index in dict.fromkeys(c.input for c in comments):
         here = {}
         for comment in [c for c in comments if c.input == index]:
             key = (comment.story, comment.para_key, comment.start, comment.end, comment.ends_in, comment.new_words, comment.words_after, comment.ref.author,
                    normalize(comment.ref.text)[0],
-                   comment.parent_key)
+                   comment.parent_key, comment.parent_para if alike[comment.parent_key] > 1 else None)
             here[key] = here.get(key, 0) + 1
             if here[key] > kept.get(key, 0):
                 kept[key] = here[key]
@@ -730,4 +733,4 @@ def plan(current, changesets, inputs) -> MergePlan:
     placed = [together(item) for item in placed]
     placed.sort(key=place_key)
     found.sort(key=lambda c: (order.get(c.story, 99), para_index(c.para_key), c.start))
-    return MergePlan(placed=placed, collisions=found, comments=_once(comments, inputs), unplaced=unplaced, inputs=inputs, shared=shared)
+    return MergePlan(placed=placed, collisions=found, comments=_once(comments, inputs, current), unplaced=unplaced, inputs=inputs, shared=shared)

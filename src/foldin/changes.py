@@ -182,6 +182,8 @@ class ParaDelete:
     was: str = ""
     # Who struck out which part of its words, when several people did: as ``Edit.struck``.
     struck: tuple = ()
+    # Who struck out its paragraph mark, when that was someone other than ``author``.
+    mark: str | None = None
 
 
 def para_index(key):
@@ -691,7 +693,15 @@ def _by_sentence(ta, tb, was_a=None):
         if tag == "equal":
             out.append(("equal", a1, a2, b1, b2))
             continue
-        out += [(t, x1 + a1, x2 + a1, y1 + b1, y2 + b1) for t, x1, x2, y1, y2 in _token_matcher(ta[a1:a2], tb[b1:b2]).get_opcodes()]
+        # As many sentences on each side, each the one facing it with other figures: compared one with one, a day rate
+        # of 80 and a night rate of 40 that swapped stay two changed rates, not words moved from one to the other.
+        facing = [(i1 + k, j1 + k) for k in range(i2 - i1)]
+        if i2 - i1 == j2 - j1 > 1 and all(FIGURES.sub("#", whole_a[i]) == FIGURES.sub("#", whole_b[j]) for i, j in facing):
+            pieces = [(sa[i], sa[i + 1], sb[j], sb[j + 1]) for i, j in facing]
+        else:
+            pieces = [(a1, a2, b1, b2)]
+        for p1, p2, q1, q2 in pieces:
+            out += [(t, x1 + p1, x2 + p1, y1 + q1, y2 + q1) for t, x1, x2, y1, y2 in _token_matcher(ta[p1:p2], tb[q1:q2]).get_opcodes()]
     joined = []
     for tag, a1, a2, b1, b2 in out:
         if a1 == a2 and b1 == b2:
@@ -743,6 +753,7 @@ class Pairing:
 
 
 LONG_TEXT = 2_000  # words, past which sharing most of them is enough to be related
+SAME_WORDS = 0.9  # a share of the words in common, in any order, that is enough at any length
 
 
 def _unrelated(a, b):
@@ -754,7 +765,9 @@ def _unrelated(a, b):
     shared = 2 * sum((Counter(words_a) & Counter(words_b)).values()) / (len(words_a) + len(words_b))
     if shared < UNRELATED_SIMILARITY:
         return True
-    if len(words_a) + len(words_b) > LONG_TEXT:
+    if len(words_a) + len(words_b) > LONG_TEXT or shared >= SAME_WORDS:
+        # Nearly all the same words, such as the day and night rates of a tariff swapped all down it: the same clause,
+        # whose words in order a comparison of so many like ones may hardly match.
         return False
     return _token_matcher(words_a, words_b).ratio() < UNRELATED_SIMILARITY
 
@@ -1037,12 +1050,23 @@ def _section_words(view):
 
 
 def _sections_facing(base, copy):
-    """{base section: copy section}, each found by its words, or else in order among those not found; or None."""
+    """{base section: copy section}, each found by its words, or else by the words most like its own, or else in order
+    among those not found; or None."""
     ours, theirs = _section_words(base), _section_words(copy)
     if len(ours) != len(theirs) or len(ours) < 2:
         return None
     counts = Counter(ours), Counter(theirs)
     out = {k: theirs.index(text) for k, text in enumerate(ours) if counts[0][text] == 1 and counts[1][text] == 1}
+    # Reworded throughout since ("upon collection" now "upon release"): each faces the one most like it, if that one
+    # is most like it in turn.
+    left = [k for k in range(len(ours)) if k not in out]
+    free = [k for k in range(len(theirs)) if k not in out.values()]
+    alike = {(i, j): similarity(ours[i], theirs[j]) for i in left for j in free}
+    for i in left:
+        j = max(free, key=lambda j: alike[i, j], default=None)
+        if (j is not None and alike[i, j] >= PAIR_SIMILARITY and max(alike[k, j] for k in left) == alike[i, j]
+                and sum(alike[i, x] == alike[i, j] for x in free) == 1 and sum(alike[k, j] == alike[i, j] for k in left) == 1):
+            out[i] = j
     rest = [k for k in range(len(theirs)) if k not in out.values()]
     out.update(zip([k for k in range(len(ours)) if k not in out], rest))
     return out
@@ -1184,6 +1208,10 @@ def _look_changes(index, pairing, before, after, author):
 def _pair_edits(index, pairing, author, before, after):
     base, copy = pairing.base, pairing.copy
     edits, automatic = [], 0
+    if (tracked := _tracked_paragraph(base, copy)) is not None:
+        for start, end, cs, ce, spans in tracked:
+            _add_edits(edits, index, pairing, author, before, after, start, end, cs, ce, spans)
+        return edits, automatic
     for tag, a1, a2, b1, b2 in pairing.opcodes:
         if tag == "equal":
             continue
@@ -1397,11 +1425,7 @@ def _tracked_pieces(old_text, copy, start, end, cs, ce, spans):
         return whole
 
     def undone(spans, cs, ce):
-        at = {}
-        for span in spans:
-            at.setdefault(span.offset, []).append(span)
-        before = "".join(["".join(s.text for s in at.get(k, ())) + ("" if copy.inserted_by[k] else copy.text[k]) for k in range(cs, ce)])
-        return at, before + "".join(s.text for s in at.get(ce, ()))
+        return _undone(copy, spans, cs, ce)
 
     at, before = undone(spans, cs, ce)
     if before != old_text[start:end] and before.startswith(old_text[start:end]) and end > start:
@@ -1418,6 +1442,21 @@ def _tracked_pieces(old_text, copy, start, end, cs, ce, spans):
         end, ce, spans = start + len(before), far, wider
     elif before != old_text[start:end]:
         return whole
+    return _split_tracked(copy, at, start, cs, ce) or whole
+
+
+def _undone(copy, spans, cs, ce):
+    """Where each of ``spans`` is struck out, and copy.text[cs:ce] as it read before its tracked changes."""
+    at = {}
+    for span in spans:
+        at.setdefault(span.offset, []).append(span)
+    before = "".join(["".join(s.text for s in at.get(k, ())) + ("" if copy.inserted_by[k] else copy.text[k]) for k in range(cs, ce)])
+    return at, before + "".join(s.text for s in at.get(ce, ()))
+
+
+def _split_tracked(copy, at, start, cs, ce):
+    """copy.text[cs:ce], which reads as the base from ``start`` with its tracked changes undone, in one change for each
+    run of tracked changes: (base start, base end, copy start, copy end, struck-out spans)."""
     # Tracked changes side by side are one change, whoever made them: what each person did is told apart within it.
     # Characters nobody touched between them make them separate changes.
     pieces, b, k = [], start, cs
@@ -1441,7 +1480,18 @@ def _tracked_pieces(old_text, copy, start, end, cs, ce, spans):
             continue
         add(b, b, k, k + 1, [])
         k += 1
-    return [tuple(p) for p in pieces] or whole
+    return [tuple(p) for p in pieces]
+
+
+def _tracked_paragraph(base, copy):
+    """The changes to a paragraph that differs from the base only by tracked changes two or more people made, each
+    run of them on its own, or None. The comparison alone may join one person's change to the next."""
+    if getattr(base, "deleted", ()) or any(base.inserted_by) or not copy.deleted and not any(copy.inserted_by):
+        return None
+    if len(({s.author for s in copy.deleted} | set(copy.inserted_by)) - {None}) < 2:
+        return None
+    at, before = _undone(copy, copy.deleted, 0, len(copy.text))
+    return _split_tracked(copy, at, 0, 0, len(copy.text)) if before == base.text else None
 
 
 def _struck_beside(copy, start, end):
@@ -1770,13 +1820,13 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
             if normalize(para.text)[0] in added and any(n.get(W + "name") in named for n in para.element(base.stories[item.story]).iter(W + "bookmarkStart")):
                 report(item.story, item.para_key, "Field change", para.text, "the cross-references to this clause still point to its old place")
 
-    def deletion(story, para, who, row=None, spans=()):
+    def deletion(story, para, who, row=None, spans=(), mark=None):
         old = before[para.key]
         if old.objects or old.boxes or old.equations:
             # Only words are struck through; the picture would be left behind without a mark.
             report(story, para.key, "Image change", para.text)
         edits.append(ParaDelete(input, story, para.key, who or author, None, "tracked" if who else "untracked", row,
-                                struck=_struck_by(para.text, 0, len(para.text), spans)))
+                                struck=_struck_by(para.text, 0, len(para.text), spans), mark=mark if who and mark != who else None))
 
     for name, copy_name in stories:
         kind = (name or copy_name).split(":")[0]
@@ -1871,8 +1921,10 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
                     automatic += 1
                 else:
                     # Struck out in the copy: by whoever struck that one out, not another that says the same.
-                    who = _struck_words_by(copy_story.paras[struck[b.key]]) if b.key in struck else removed.get(normalize(b.text)[0])
-                    deletion(name, b, step.author or who, spans=copy_story.paras[struck[b.key]].deleted if b.key in struck else ())
+                    gone_para = copy_story.paras[struck[b.key]] if b.key in struck else None
+                    who = _struck_words_by(gone_para) if gone_para is not None else removed.get(normalize(b.text)[0])
+                    deletion(name, b, step.author or who, spans=gone_para.deleted if gone_para is not None else (),
+                             mark=gone_para.mark_deleted_by if gone_para is not None and not step.author else None)
             elif step.action == "row_restore":
                 report(name, b.paras[0].key if b.paras else None, "Row deletion undone", " | ".join(p.original or p.text for p in b.paras),
                        "the base takes this row out with tracking, and the copy keeps it")

@@ -59,6 +59,21 @@ def _pick(wanted, paths, answer):
     return found[0]
 
 
+def _split_answer(answer, copies, versions):
+    """COPY=VERSION as (copy, version), at the = that names one of each: a file name may have an = in it too."""
+    def names(wanted, paths):
+        try:
+            _pick(wanted, paths, answer)
+            return True
+        except MergeError:
+            return False
+
+    cuts = [k for k, c in enumerate(answer) if c == "="]
+    fits = [k for k in cuts if names(answer[:k], copies) and names(answer[k + 1:], versions)]
+    at = fits[0] if len(fits) == 1 else cuts[-1] if cuts else -1
+    return (answer[:at], answer[at + 1:]) if at >= 0 else ("", answer)
+
+
 def _merge(args):
     paths = [*args.version, args.current]
     versions = {path.name: path.read_bytes() for path in paths}
@@ -72,7 +87,7 @@ def _merge(args):
         raise MergeError("invalid", f"--out {args.out}: give a file name in a folder that exists.")
     bases = {}
     for answer in args.base:
-        name, _, base = answer.rpartition("=")
+        name, base = _split_answer(answer, [path for path, _ in copies], paths)
         bases[_pick(name, [path for path, _ in copies], answer)] = paths[_pick(base, paths, answer)].name
     inputs = [MergeInput(path.name, path.read_bytes(), author, bases.get(i)) for i, (path, author) in enumerate(copies)]
     when = args.when or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

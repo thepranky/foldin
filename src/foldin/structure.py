@@ -124,11 +124,45 @@ def _paragraph_steps(base, copy, previous, in_cell, following=None):
     return steps
 
 
+def _label(row):
+    from foldin.changes import normalize
+
+    return normalize(" ".join(p.text for p in _flat(row.cells[0])))[0].strip() if row.cells else ""
+
+
+def _rows_aligned(base_rows, copy_rows, doubtful):
+    """``align`` for rows, keeping rows named alike by their first cell ("Lake", "Fen") together: when a row is added
+    at the top and another taken out at the bottom, and all rows have been changed since, rows paired in order would
+    each face the row before."""
+    from foldin.changes import align
+
+    found = list(align(base_rows, copy_rows, doubtful))
+    labels = [[_label(r) for r in rows] for rows in (base_rows, copy_rows)]
+    unique = [{x for x in side if x and side.count(x) == 1} for side in labels]
+    named = unique[0] & unique[1]
+    if not any(a == "pair" and _label(b) != _label(c) and (_label(b) in named or _label(c) in named) for a, b, c in found):
+        return found
+    anchors = [(i, labels[1].index(x)) for i, x in enumerate(labels[0]) if x in named]
+    if [j for _, j in anchors] != sorted(j for _, j in anchors):
+        return found  # rows reordered: the moves are another matter
+    out, i, j, previous = [], 0, 0, None
+    for ai, aj in [*anchors, (len(base_rows), len(copy_rows))]:
+        for action, b, c in align(base_rows[i:ai], copy_rows[j:aj], doubtful):
+            out.append((action, previous if action == "insert" and b is None else b, c))
+            if action != "insert":
+                previous = b
+        if ai < len(base_rows):
+            out.append(("pair", base_rows[ai], copy_rows[aj]))
+            previous = base_rows[ai]
+        i, j = ai + 1, aj + 1
+    return out
+
+
 def _table_steps(base, copy):
     from foldin.changes import align
 
     steps, skip, doubtful = [], [], set()
-    for action, b, c in align(base.rows, copy.rows, doubtful):
+    for action, b, c in _rows_aligned(base.rows, copy.rows, doubtful):
         if action == "delete" or action == "pair" and c.deleted_by is not None and b.deleted_by is None:
             skip += [b.element] + ([c.element] if c is not None else [])
             steps.append(Step("row_delete", b, c, author=c.deleted_by if c is not None else None))

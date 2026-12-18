@@ -37,6 +37,29 @@ def words(data, who="Nobody"):
     return " ".join(" ".join(reject(data, who)).split())
 
 
+def doubled(data):
+    """The comment on the timing asked twice, the second with paragraph id 00000013, and a reply answering that one."""
+    root, comments, extended = xml(data), xml(data, "word/comments.xml"), xml(data, "word/commentsExtended.xml")
+    question = deepcopy(comments[0])
+    question.set(W + "id", "7")
+    question.find(W + "p").set(W14 + "paraId", "00000013")
+    comments.append(question)
+    row = deepcopy(extended[0])
+    row.set(W15 + "paraId", "00000013")
+    row.attrib.pop(W15 + "paraIdParent", None)
+    extended.append(row)
+    for tag in ("commentRangeStart", "commentRangeEnd", "commentReference"):
+        node = next(root.iter(W + tag))
+        node = node.getparent() if tag == "commentReference" else node
+        twin = deepcopy(node)
+        next(twin.iter(W + tag)).set(W + "id", "7")
+        node.addnext(twin)
+    for row in extended:
+        if row.get(W15 + "paraIdParent"):
+            row.set(W15 + "paraIdParent", "00000013")
+    return put(put(put(data, D, root), "word/comments.xml", comments), "word/commentsExtended.xml", extended)
+
+
 class TrackedByTwo(unittest.TestCase):
     def test_two_peoples_replacements_side_by_side_stay_each_their_own(self):
         base = paragraph("The buyer shall pay GBP 500 per unit on completion.")
@@ -172,27 +195,6 @@ class Threads(unittest.TestCase):
         self.assertIn(b"paraIdParent", parts_of(result.docx)["word/commentsExtended.xml"])
 
     def test_a_reply_to_one_of_two_alike_comments_on_the_same_words_stays_with_that_one(self):
-        def doubled(data):
-            root, comments, extended = xml(data), xml(data, "word/comments.xml"), xml(data, "word/commentsExtended.xml")
-            question = deepcopy(comments[0])
-            question.set(W + "id", "7")
-            question.find(W + "p").set(W14 + "paraId", "00000013")
-            comments.append(question)
-            row = deepcopy(extended[0])
-            row.set(W15 + "paraId", "00000013")
-            row.attrib.pop(W15 + "paraIdParent", None)
-            extended.append(row)
-            for tag in ("commentRangeStart", "commentRangeEnd", "commentReference"):
-                node = next(root.iter(W + tag))
-                node = node.getparent() if tag == "commentReference" else node
-                twin = deepcopy(node)
-                next(twin.iter(W + tag)).set(W + "id", "7")
-                node.addnext(twin)
-            for row in extended:
-                if row.get(W15 + "paraIdParent"):
-                    row.set(W15 + "paraIdParent", "00000013")
-            return put(put(put(data, D, root), "word/comments.xml", comments), "word/commentsExtended.xml", extended)
-
         base, copy = doubled(timing(on=0)), doubled(timing(on=0, reply=True))
         ids = {c.find(W + "p").get(W14 + "paraId") for c in xml(base, "word/comments.xml")}
         self.assertIn("00000013", ids)

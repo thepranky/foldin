@@ -18,6 +18,7 @@ import posixpath
 import re
 import zipfile
 import zlib
+from bisect import bisect_left
 from dataclasses import dataclass, field
 
 from lxml import etree
@@ -570,7 +571,9 @@ def _read_docx(raw):
             count += len(elements)
             if count > MAX_PARAGRAPHS:
                 raise MergeError("too_long", f"This document has more than {MAX_PARAGRAPHS:,} paragraphs.", 400)
+            first = len(anchors)
             paras = [_read_paragraph(p, name, i, anchors, automatic, path_of(p, places)) for i, p in enumerate(elements)]
+            _loose_ranges(root, elements, paras, anchors, first)
             _settle_joins(paras, elements)
             stories[name] = Story(name=name, part=part, paras=paras, root=root, elements=elements)
         _slots(archive, stories)
@@ -593,6 +596,24 @@ def _read_docx(raw):
         elif local == "commentReference" and row.para_key is None:
             row.para_key, row.start, row.end = key, offset, offset
     return DocView(stories=stories, comments=sorted(comments.values(), key=lambda c: c.id), raw=raw)
+
+
+def _loose_ranges(root, elements, paras, anchors, first):
+    """A comment range that starts between paragraphs starts at the beginning of the next, and one that ends between
+    them ends at the end of the one before."""
+    loose = [n for n in root.iter(W + "commentRangeStart", W + "commentRangeEnd") if next(n.iterancestors(W + "p"), None) is None]
+    if not loose or not paras:
+        return
+    order = {node: k for k, node in enumerate(root.iter())}
+    places = [order[e] for e in elements]
+    for node in loose:
+        before = bisect_left(places, order[node])  # paragraphs before it
+        comment_id = int(node.get(W + "id"))
+        if node.tag == W + "commentRangeStart" and before < len(paras):
+            anchors.insert(first, ("commentRangeStart", comment_id, paras[before].key, 0))
+            first += 1
+        elif node.tag == W + "commentRangeEnd" and before:
+            anchors.append(("commentRangeEnd", comment_id, paras[before - 1].key, len(paras[before - 1].text)))
 
 
 def _linked_parts(archive):
