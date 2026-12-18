@@ -8,6 +8,7 @@ row, never as a few stray paragraphs.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from dataclasses import replace as dataclass_replace
 
 from foldin.reading import DELETIONS, INSERTIONS, W, story_paragraphs
 
@@ -126,8 +127,8 @@ def _paragraph_steps(base, copy, previous, in_cell, following=None):
 def _table_steps(base, copy):
     from foldin.changes import align
 
-    steps, skip = [], []
-    for action, b, c in align(base.rows, copy.rows):
+    steps, skip, doubtful = [], [], set()
+    for action, b, c in align(base.rows, copy.rows, doubtful):
         if action == "delete" or action == "pair" and c.deleted_by is not None and b.deleted_by is None:
             skip += [b.element] + ([c.element] if c is not None else [])
             steps.append(Step("row_delete", b, c, author=c.deleted_by if c is not None else None))
@@ -138,8 +139,12 @@ def _table_steps(base, copy):
             else:
                 steps.append(Step("row_insert", base.paras[0] if base.paras else None, c, before=True))
         elif len(b.cells) == len(c.cells):
+            if b.deleted_by is not None and c.deleted_by is None:
+                steps.append(Step("row_restore", b, c))  # the base takes it out with tracking; the copy keeps it
             for ours, theirs in zip(b.cells, c.cells):
-                steps.extend(_steps(ours, theirs, None, True))
+                # A row among rows that read alike, beside rows only one side has: its clauses may be another row's.
+                steps.extend(dataclass_replace(step, doubtful=True) if id(c) in doubtful and step.action == "pair" else step
+                             for step in _steps(ours, theirs, None, True))
         else:
             whole = [[Row(None, [cell], _flat(cell), " ".join(p.text for p in _flat(cell))) for cell in row.cells] for row in (b, c)]
             for kind, ours, theirs in align(*whole):

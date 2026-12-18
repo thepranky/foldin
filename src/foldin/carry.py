@@ -740,6 +740,15 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             ends_in = None
             if comment.ends_in and (last := pairings.get(comment.ends_in[0])) is not None and not last.doubtful:
                 ends_in = (last.base.key, last.base_position(comment.ends_in[1], end=True))
+            elif comment.ends_in and comment.ends_in[0] != comment.para_key:
+                # The clause it ended in has gone since: as far as the last of its clauses that is still here, and say so.
+                key = comment.ends_in[0]
+                while key != comment.para_key and (key not in pairings or pairings[key].doubtful) and para_index(key) > 0:
+                    key = f"{key.rsplit(':', 1)[0]}:{para_index(key) - 1}"
+                if key != comment.para_key and key in pairings and pairings[key].base.story == pairing.base.story:
+                    ends_in = (pairings[key].base.key, len(pairings[key].base.text))
+                out.unplaced.append(Unplaced(changes.input, comment.ref.author, pairing.base.story, pairing.base.key, comment.ref.text,
+                                             f"Comment range change by {comment.ref.author}", "the last clause it was on has gone since"))
             if (pairing.base.key, start, end, *said, comment.parent_key, ends_in) in there or same_words:
                 out.duplicates += 1  # the current version already has this comment here
                 continue

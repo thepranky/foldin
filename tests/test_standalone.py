@@ -174,6 +174,19 @@ class CommandLineTests(TestCase):
         (row,) = json.loads(out.getvalue())["changes"]
         self.assertEqual(row["notes"], [{"kind": "footnote", "text": "Only for bonded goods.", "after": "storage"}])
 
+    def test_changes_list_the_note_in_a_new_clause(self):
+        from tests.fixtures import P, docx
+        from tests.test_final_review import noted
+
+        (self.root / "terms.docx").write_bytes(docx(P("Payment in advance.")))
+        (self.root / "anne.docx").write_bytes(noted(P("Storage", " and delivery are charged separately."), P("Payment in advance."),
+                                                    notes=["Subject to the annual cap."], after="Storage"))
+        out = io.StringIO()
+        with contextlib.chdir(self.root), contextlib.redirect_stdout(out):
+            main(["changes", "terms.docx", "anne.docx"])
+        (row,) = json.loads(out.getvalue())["changes"]
+        self.assertEqual(row["notes"], [{"kind": "footnote", "text": "Subject to the annual cap.", "after": "Storage"}])
+
     def test_an_answer_about_an_unknown_file_is_refused(self):
         for answer in ("other.docx=v2.docx", "copy.docx=v9.docx", "copy.docx"):
             code, _, err = self.run_it("--base", answer)

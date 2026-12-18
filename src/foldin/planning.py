@@ -393,12 +393,17 @@ def differences(first, second):
     mine = [seen(n)[1:] for n in first.notes]
     places = _note_places(first) if isinstance(first, ParaInsert) else None
     theirs = _note_places(second) if places is not None else None
+    if places is not None:  # where each note is in the first copy, by its words: notes may have swapped places
+        where_first = {}
+        for k, (_, words, _) in enumerate(map(seen, first.notes)):
+            if k < len(places):
+                where_first.setdefault(words, []).append(places[k])
     for k, (note, words, shape) in enumerate(map(seen, second.notes)):
         how, detail = None, ""
         if (words, shape) not in mine:
             # The same words in a table laid out otherwise is another note too: 100 under Price is not 100 under Limit.
             how = f"New {note.kind}" if words not in [w for w, _ in mine] else f"{note.kind.capitalize()} layout change"
-        elif theirs is not None and k < len(theirs) and theirs[k] not in places:
+        elif theirs is not None and k < len(theirs) and theirs[k] not in where_first.get(words, places):
             # The same note on other words of the same clause.
             how, detail = f"{note.kind.capitalize()} place change", f'after "{theirs[k][-40:]}"'
         if how:

@@ -458,12 +458,11 @@ def usual_names(raw: bytes) -> bytes:
             for link in links:
                 kind = link.get("Type", "").rsplit("/", 1)[-1]
                 target = link.get("Target", "")
-                if kind not in USUAL_PARTS or link.get("TargetMode") == "External" or target.startswith("/"):
+                if kind not in USUAL_PARTS or link.get("TargetMode") == "External":
                     continue
-                part = posixpath.normpath("word/" + target)
+                part = target.lstrip("/") if target.startswith("/") else posixpath.normpath("word/" + target)
                 usual = USUAL_PARTS[kind]
-                # Only beside the document, so that the links of the part itself still point where they did.
-                if part != usual and part in names and usual not in names and posixpath.dirname(part) == "word":
+                if part != usual and part in names and usual not in names and usual not in moves.values():
                     moves[part] = usual
                     link.set("Target", usual.removeprefix("word/"))
             if not moves:
@@ -472,12 +471,28 @@ def usual_names(raw: bytes) -> bytes:
             for node in types if types is not None else ():
                 if node.get("PartName", "").lstrip("/") in moves:
                     node.set("PartName", "/" + moves[node.get("PartName").lstrip("/")])
-            renamed = {**moves, **{f"word/_rels/{posixpath.basename(a)}.rels": f"word/_rels/{posixpath.basename(b)}.rels" for a, b in moves.items()}}
+            def rels_of(part):
+                return f"{posixpath.dirname(part)}/_rels/{posixpath.basename(part)}.rels"
+
+            renamed = {**moves, **{rels_of(a): rels_of(b) for a, b in moves.items()}}
+            # A part's own links are relative to its folder: from another folder, they say the same from the new one.
+            relinked = {}
+            for a, b in moves.items():
+                if rels_of(a) in names and posixpath.dirname(a) != posixpath.dirname(b):
+                    own = _parse(archive, rels_of(a))
+                    for link in own:
+                        target = link.get("Target", "")
+                        if link.get("TargetMode") != "External" and target and not target.startswith("/"):
+                            whole = posixpath.normpath(posixpath.join(posixpath.dirname(a), target))
+                            link.set("Target", posixpath.relpath(whole, posixpath.dirname(b)))
+                    relinked[rels_of(a)] = etree.tostring(own, xml_declaration=True, encoding="UTF-8", standalone=True)
             out = io.BytesIO()
             with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as package:
                 for entry in archive.infolist():
                     if entry.filename == rels:
                         data = etree.tostring(links, xml_declaration=True, encoding="UTF-8", standalone=True)
+                    elif entry.filename in relinked:
+                        data = relinked[entry.filename]
                     elif entry.filename == "[Content_Types].xml" and types is not None:
                         data = etree.tostring(types, xml_declaration=True, encoding="UTF-8", standalone=True)
                     else:

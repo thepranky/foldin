@@ -33,6 +33,7 @@ UNRELATED_SIMILARITY = 0.35
 SENTENCE_WORDS = 8
 # Compare every old paragraph of a changed stretch with every new one up to this many pairs.
 EXACT_PAIRS = 2500
+EXACT_LETTERS = 1_500_000  # and as many letters compared in all: long clauses take as long as many short ones
 # Past that, how many new paragraphs beyond the length difference each old one is compared with.
 LOOK_AHEAD = 50
 
@@ -101,6 +102,8 @@ class Note:
     text: str
     xml: bytes
     links: tuple = ()  # (relationship id, address)
+    # Who put its number in with tracking, when it is among new words and somebody else did.
+    author: str | None = None
 
 
 @dataclass(frozen=True)
@@ -176,6 +179,8 @@ class ParaDelete:
     row: str | None = None
     # The words the person deleted, when the current version has others.
     was: str = ""
+    # Who struck out which part of its words, when several people did: as ``Edit.struck``.
+    struck: tuple = ()
 
 
 def para_index(key):
@@ -768,7 +773,8 @@ def _best_pairs(old, new, last=(), never=()):
     often the neighbour of the right one. New paragraphs in ``last`` are taken
     only when no other one fits, and those in ``never`` not at all.
     """
-    if len(old) * len(new) > EXACT_PAIRS:
+    letters = len(new) * sum(map(len, old)) + len(old) * sum(map(len, new))
+    if len(old) * len(new) > EXACT_PAIRS or letters > EXACT_LETTERS:
         # Each old one is looked for a little way ahead only: as far as the two sides differ in length, and some.
         out, j, reach = {}, 0, LOOK_AHEAD + abs(len(new) - len(old))
         for i, text in enumerate(old):
@@ -993,7 +999,14 @@ def pair_stories(base, copy):
         ours = [n for n in base.stories if n.split(":")[0] == kind]
         theirs = [n for n in copy.stories if n.split(":")[0] == kind]
         if kind in {"header", "footer"}:
-            # Each section's own header faces the same section's, whatever the parts are called.
+            # One that reads word for word like one other only is that one, wherever its section has gone since.
+            texts = [{n: "\n".join(p.text for p in view.stories[n].paras) for n in names} for view, names in ((base, ours), (copy, theirs))]
+            counts = [Counter(t.values()) for t in texts]
+            by_text = {t: n for n, t in texts[1].items()}
+            same = {n: by_text[t] for n, t in texts[0].items() if t.strip() and counts[0][t] == 1 and counts[1][t] == 1}
+            out.extend(same.items())
+            ours, theirs = [n for n in ours if n not in same], [n for n in theirs if n not in same.values()]
+            # Each other section's own header faces the same section's, whatever the parts are called.
             slots = [{view.stories[n].slots: n for n in names} for view, names in ((base, ours), (copy, theirs))]
             if all(len(found) == len(names) and () not in found for found, names in zip(slots, (ours, theirs))) and slots[0].keys() == slots[1].keys():
                 out.extend((name, slots[1][key]) for key, name in slots[0].items())
@@ -1116,9 +1129,38 @@ def _pair_edits(index, pairing, author, before, after):
             moved = _where_struck(base.text, copy.text, start, end, cs, ce, near)
             if base.text[moved[0]:moved[1]] == "".join(s.text for s in near):
                 spans = near
-        for start, end, cs, ce, spans in _tracked_pieces(base.text, copy, start, end, cs, ce, spans):
-            _add_edits(edits, index, pairing, author, before, after, start, end, cs, ce, spans)
+        pieces = _by_control(base, copy, start, end, cs, ce)
+        for piece in pieces:
+            inside = spans if len(pieces) == 1 else [s for s in spans if piece[2] <= s.offset <= piece[3]]
+            for start2, end2, cs2, ce2, spans2 in _tracked_pieces(base.text, copy, *piece, inside):
+                _add_edits(edits, index, pairing, author, before, after, start2, end2, cs2, ce2, spans2)
     return edits, automatic
+
+
+def _controls(para, start, end):
+    """[(control id, start, end)]: the runs of ``para.text[start:end]`` that are in each inline content control, or none."""
+    out = []
+    for k in range(start, end):
+        run = para.runs[k] if k < len(para.runs) else None
+        holder = next((a for a in run.iterancestors(W + "sdt", W + "p") if a.tag == W + "sdt"), None) if run is not None else None
+        mark = holder.find(f"{W}sdtPr/{W}id") if holder is not None else None
+        name = mark.get(W + "val") if mark is not None else None
+        if out and out[-1][0] == name:
+            out[-1][2] = k + 1
+        else:
+            out.append([name, k, k + 1])
+    return out
+
+
+def _by_control(base, copy, start, end, cs, ce):
+    """A change across several content controls, such as currency and amount side by side, one piece in each: when
+    the words before and after it are in the same controls, in the same order, on both sides, the new words of each
+    control replace that control's old words, and no others."""
+    ours, theirs = _controls(base, start, end), _controls(copy, cs, ce)
+    names = [n for n, _, _ in ours]
+    if len(ours) < 2 or names != [n for n, _, _ in theirs] or None in names or len(set(names)) != len(names):
+        return [(start, end, cs, ce)]
+    return [(a, b, c, d) for (_, a, b), (_, c, d) in zip(ours, theirs)]
 
 
 def _add_edits(edits, index, pairing, author, before, after, start, end, cs, ce, spans):
@@ -1588,12 +1630,13 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
             if normalize(para.text)[0] in added and any(n.get(W + "name") in named for n in para.element(base.stories[item.story]).iter(W + "bookmarkStart")):
                 report(item.story, item.para_key, "Field change", para.text, "the cross-references to this clause still point to its old place")
 
-    def deletion(story, para, who, row=None):
+    def deletion(story, para, who, row=None, spans=()):
         old = before[para.key]
         if old.objects or old.boxes or old.equations:
             # Only words are struck through; the picture would be left behind without a mark.
             report(story, para.key, "Image change", para.text)
-        edits.append(ParaDelete(input, story, para.key, who or author, None, "tracked" if who else "untracked", row))
+        edits.append(ParaDelete(input, story, para.key, who or author, None, "tracked" if who else "untracked", row,
+                                struck=_struck_by(para.text, 0, len(para.text), spans)))
 
     for name, copy_name in stories:
         kind = (name or copy_name).split(":")[0]
@@ -1689,7 +1732,10 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
                 else:
                     # Struck out in the copy: by whoever struck that one out, not another that says the same.
                     who = _struck_words_by(copy_story.paras[struck[b.key]]) if b.key in struck else removed.get(normalize(b.text)[0])
-                    deletion(name, b, step.author or who)
+                    deletion(name, b, step.author or who, spans=copy_story.paras[struck[b.key]].deleted if b.key in struck else ())
+            elif step.action == "row_restore":
+                report(name, b.paras[0].key if b.paras else None, "Row deletion undone", " | ".join(p.original or p.text for p in b.paras),
+                       "the base takes this row out with tracking, and the copy keeps it")
             elif step.action == "row_delete":
                 for para in b.paras:
                     deletion(name, para, step.author, b.paras[0].key)
@@ -1829,7 +1875,7 @@ def _note_changes(input, base, copy, package, pairings, holders, removed, new, e
             if note.text.strip():
                 report(name, None, f"New {kind}", note.text)
         elif any(found == name for edit in edits if isinstance(edit, Edit) and edit.para_key == getattr(pairings.get(para.key), "base", para).key for _, found in edit.notes):
-            inside[name] = note
+            inside[name] = replace(note, author=ref.author) if ref is not None and ref.author else note
         elif para.key in pairings:
             pairing = pairings[para.key]
             earlier = [r for r in para.notes[:next(n for n, r in enumerate(para.notes) if r is ref)] if r.offset == ref.offset]

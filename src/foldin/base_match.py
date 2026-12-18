@@ -72,12 +72,14 @@ def _in_order(view, named=False):
 def _matched(a, b):
     """(words the two have in common, and of those the ones in the same order).
 
-    Too long to compare exactly, the words are counted, and for their order the pairs of neighbouring words: words in
-    another order ("day 80 night 40" for "day 40 night 80") are the same words, but not in the same order.
+    Too long to compare exactly, the words are counted, and for their order the runs of four neighbouring words: words
+    in another order ("day 80 night 40" for "day 40 night 80") are the same words, but not in the same order. Pairs
+    would not tell: "GBP 40" is there either way, once for the day and once for the night.
     """
     if len(a) * len(b) > EXACT_LIMIT:
         words = sum((Counter(a) & Counter(b)).values())
-        return words, min(words, sum((Counter(zip(a, a[1:])) & Counter(zip(b, b[1:]))).values()) + 1)
+        runs = sum((Counter(zip(a, a[1:], a[2:], a[3:])) & Counter(zip(b, b[1:], b[2:], b[3:]))).values())
+        return words, min(words, runs + 3)
     same = sum(block.size for block in SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
     return same, same
 

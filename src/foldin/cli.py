@@ -83,6 +83,8 @@ def _merge(args):
 
 
 def _row(item, paras, copy_paras=None):
+    from foldin.planning import _note_places
+
     """One change, as the words before and after and the paragraph it is in."""
     text = paras.get(getattr(item, "para_key", None) or getattr(item, "after_key", None), "")
     row = {"author": getattr(item, "author", None), "paragraph": text, "old": "", "new": ""}
@@ -91,6 +93,10 @@ def _row(item, paras, copy_paras=None):
         return {"kind": "edit", **row, "old": text[item.start:item.end], "new": item.text, **({"notes": notes} if notes else {})}
     if isinstance(item, ParaInsert):
         kind = {"para": "new clause", "row": "new table row", "table": "new table"}[item.kind]
+        places = _note_places(item)
+        notes = [{"kind": n.kind, "text": n.text, **({"after": places[k]} if k < len(places) else {})}
+                 for k, n in enumerate(n[1] if isinstance(n, tuple) else n for n in item.notes)]
+        row = {**row, **({"notes": notes} if notes else {})}
         if item.after_key is None:  # first in the document: before what is first now
             first = next((t for key, t in paras.items() if key.startswith(f"{item.story}:")), "")
             return {"kind": kind, **row, "paragraph": first, "new": item.text, "place": "before paragraph"}

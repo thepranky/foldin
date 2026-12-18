@@ -296,7 +296,14 @@ def failures(output_raw, plan, current_raw, copies=None, signed=SIGNED):
             if not take_insert(item):
                 failed(item, item.text)
         elif isinstance(item, ParaDelete):
-            if not output.deleted_by(item.para_key, item.author, 0, len(paras[item.para_key].text)) or not row_deleted(item):
+            length = len(paras[item.para_key].text)
+            ok = output.deleted_by(item.para_key, item.author, 0, length)
+            if not ok and sum(n for n, _, _ in item.struck) == length:
+                edges = [0]  # several people struck out its words: each part in its own name
+                for size, _, _ in item.struck:
+                    edges.append(edges[-1] + size)
+                ok = all(output.deleted_by(item.para_key, who, a, b) for (_, who, _), a, b in zip(item.struck, edges, edges[1:]))
+            if not ok or not row_deleted(item):
                 failed(item, paras[item.para_key].text)
         elif isinstance(item, Format):
             if not output.formatted(item):
@@ -317,7 +324,8 @@ def failures(output_raw, plan, current_raw, copies=None, signed=SIGNED):
                 ok = all(output.deleted_by(item.para_key, who, a, b) for (_, who, _), a, b in zip(item.struck, edges, edges[1:]))
             if ok and item.text:
                 ok = output.inserted(item.para_key, item.author, item.end if item.start != item.end else item.start, item.text)
-            ok = ok and all(output.noted(NoteInsert(item.input, item.story, item.para_key, item.end, note, item.author, None)) for _, note in item.notes)
+            ok = ok and all(output.noted(NoteInsert(item.input, item.story, item.para_key, item.end, note, note.author or item.author, None))
+                            for _, note in item.notes)
             if ok and item.text and item.link is not None:
                 ok = output.linked(item)
             if not ok:

@@ -557,7 +557,7 @@ class _Writer:
     def _uses_para_ids(self):
         return self.comments.getroot().nsmap.get("w14") == W14_NS
 
-    def _add_comment(self, element, *, parent_para_id=None):
+    def _add_comment(self, element, *, parent_para_id=None, done=False):
         """Append a w:comment, give it a fresh id and paragraph ids, and record it in commentsExtended."""
         comment_id = self.next_comment
         self.next_comment += 1
@@ -574,7 +574,7 @@ class _Writer:
             entry.set(W15 + "paraId", last)
             if parent_para_id:
                 entry.set(W15 + "paraIdParent", parent_para_id)
-            entry.set(W15 + "done", "0")
+            entry.set(W15 + "done", "1" if done else "0")  # a thread that came in resolved stays so
         self.comments.getroot().append(element)
         return comment_id, last
 
@@ -803,7 +803,18 @@ class _Writer:
                 break
         run, mark = self._note_run(note)
         (node.getparent().addnext(run) if offset else next(wrapper.iter(W + "r")).addprevious(run))
-        self.add_note(note, edit.author, mark)
+        who = note.author or edit.author
+        if who != edit.author and wrapper.tag == W + "ins" and run.getparent() is wrapper:
+            # Somebody else put the number in: the new words go on either side of it, and it is theirs.
+            rest = self._revision("ins", edit.author, edit.date)
+            for following in list(run.itersiblings()):
+                rest.append(following)
+            own = self._revision("ins", who, edit.date)
+            wrapper.addnext(own)
+            own.append(run)
+            if len(rest):
+                own.addnext(rest)
+        self.add_note(note, who, mark)
 
     def apply_format(self, item):
         for run in _Paragraph(self.elements[item.para_key]).runs_between(item.start, item.end):
@@ -927,7 +938,14 @@ class _Writer:
     def apply_delete(self, item):
         element = self.elements[item.para_key]
         paragraph = _Paragraph(element)
-        self._delete_all(paragraph, len(self.paras[item.para_key].text), item.author, item.date)
+        length = len(self.paras[item.para_key].text)
+        if item.struck and sum(n for n, _, _ in item.struck) == length:
+            at = length  # each part under whoever struck it out, right to left so that places stay put
+            for size, who, when in reversed(item.struck):
+                self._delete(paragraph.runs_between(at - size, at), who, when)
+                at -= size
+        else:
+            self._delete_all(paragraph, length, item.author, item.date)
         self.delete_notes(list(element.iter(*NOTES)), item.author, item.date)
         self._mark_paragraph(element, "del", item.author)
 
@@ -1342,7 +1360,19 @@ class _Writer:
         if not found:
             return None
         found = found[0][2]
+        if found is not None and not self._uses_para_ids():
+            self._allow_para_ids()  # an older comments part: a reply is linked by paragraph ids, so it takes them from now on
         return found if isinstance(found, str) or found is None else self._own_para_id(found)
+
+    def _allow_para_ids(self):
+        old = self.comments.getroot()
+        root = etree.Element(old.tag, attrib=dict(old.attrib), nsmap={**old.nsmap, "w14": W14_NS, "mc": MC_NS})
+        ignorable = f"{{{MC_NS}}}Ignorable"
+        root.set(ignorable, " ".join(dict.fromkeys([*(old.get(ignorable) or "").split(), "w14"])))
+        root.text = old.text
+        root.extend(list(old))
+        self.comments = root.getroottree()
+        self.trees["word/comments.xml"] = self.comments
 
     def _own_para_id(self, comment):
         """The paragraph id of a comment in the file: one written by an older program has none, and a reply needs it."""
@@ -1372,7 +1402,7 @@ class _Writer:
             if item.ref.parent_id is not None:
                 # Its comment may have come in another copy, written here a moment ago, or be in the file already.
                 parent = self.new_comment_ids.get((item.input, item.ref.parent_id), (None, None))[1] or self._parent_para_id(item)
-            comment_id, para_id = self._add_comment(element, parent_para_id=parent)
+            comment_id, para_id = self._add_comment(element, parent_para_id=parent, done=item.ref.done)
             self.written.setdefault((item.ref.author, normalize(item.ref.text)[0]), []).append((item.para_key, item.start, para_id, _reach(item)))
             self.new_comment_ids[(item.input, item.ref.id)] = (comment_id, para_id)
             start, end, reference = self._markers(comment_id)
