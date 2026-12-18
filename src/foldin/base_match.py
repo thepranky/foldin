@@ -232,6 +232,28 @@ def _kept_from(a, b, copy):
     return ours, theirs
 
 
+TRACE_SHARE = 0.5  # of a clause's words that a clause of the copy must have to be what is left of it
+
+
+def _no_trace(a, b, copy):
+    """Whether the copy has nothing left of any paragraph where versions ``a`` and ``b`` reword each other: cut, every
+    one. Then which of them it came from rests on nothing but how long their wordings were. A clause only one of them
+    has is a sign either way, there or not."""
+    either = set(a) | set(b)
+    kept = [Counter(_words(p)) for p in copy if p not in either]  # what is left of one is a paragraph the copy changed
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        if tag != "replace":
+            return False
+        for p in a[i1:i2] + b[j1:j2]:
+            words = Counter(_words(p))
+            size = sum(words.values())
+            if size and any(sum((words & q).values()) >= TRACE_SHARE * size for q in kept):
+                return False
+    return True
+
+
 def match_base(copy, versions) -> BaseMatch:
     versions = list(versions)
     # Changes the copy still has open that one version only also has open came with it: a redline sent out, with
@@ -279,9 +301,10 @@ def match_base(copy, versions) -> BaseMatch:
         return BaseMatch("ambiguous", None, [candidates[0], *twins])
     if len(rows) > 1:
         ours, theirs = _kept_from(texts[rows[0][0]], texts[rows[1][0]], target)
-        if theirs and not ours:
+        if theirs and not ours or not ours and not theirs and _no_trace(texts[rows[0][0]], texts[rows[1][0]], target):
             # The nearer version by count, but where the two differ the copy keeps only the other one's words: a
-            # reviewer who rewrote or cut a lot of the other one, or who undid this one's changes. Not to be guessed.
+            # reviewer who rewrote or cut a lot of the other one, or who undid this one's changes. Or the copy has
+            # cut all of what tells them apart. Not to be guessed.
             return BaseMatch("ambiguous", None, candidates[:2])
         between = distance(texts[rows[0][0]], texts[rows[1][0]])[0]
         if rows[1][3] - rows[0][3] < CLOSE_CALL_SHARE * between and abs(rows[1][1] - rows[0][1]) < CLOSE_CALL_SHARE * between:

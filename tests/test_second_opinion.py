@@ -140,6 +140,21 @@ class BaseChoice(unittest.TestCase):
                                                   footnotes=[*said, "See clause 12 of the Framework Agreement dated 1 May 2026."])))
 
 
+    def test_a_copy_that_cut_the_one_clause_the_versions_differ_in_does_not_say_which_it_came_from(self):
+        clauses = [P(f"Clause {n}: the Supplier shall keep record {n} for six years.") for n in range(1, 6)]
+        versions = {"v1": docx(*clauses, P("The Software covenants audit the Equipment after reasonable consultation.")),
+                    "v2": docx(*clauses, P("The Software covenants Equipment after reasonable consultation."))}
+        copy = docx(*clauses[:4], P("Clause 5: the Supplier shall keep record 5 for seven years."))
+        self.assertTrue(self.asked(versions, copy))
+
+    def test_a_copy_that_rewrote_the_clause_the_versions_differ_in_still_says_which_it_came_from(self):
+        clauses = [P(f"Clause {n}: the Supplier shall keep record {n} for six years.") for n in range(1, 6)]
+        versions = {"v1": docx(*clauses, P("The Customer shall pay each Invoice within 30 days of receipt.")),
+                    "v2": docx(*clauses, P("The Customer shall pay each Invoice within 45 days of receipt."))}
+        copy = docx(*clauses, P("The Customer shall promptly pay each undisputed Invoice within 30 days of receipt."))
+        result = combine(("v2", versions["v2"]), [MergeInput("copy.docx", copy, "Ben")], versions, when=WHEN)
+        self.assertEqual(result.report["inputs"][0]["base_version_id"], "v1")
+
 class Splits(unittest.TestCase):
     def test_a_clause_split_just_after_an_open_insertion_is_left_out_whole_not_half_made(self):
         from tests.test_fifth_review import reject
@@ -160,3 +175,48 @@ class Splits(unittest.TestCase):
         result = combine(("now", current), [MergeInput("ben.docx", copy, "Ben")], {}, when=WHEN)
         self.assertEqual(reject(result.docx, "Ben"), reject(current, "Ben"))
         self.assertTrue(result.report["unplaced"])
+
+
+    def test_a_split_beside_an_open_insertion_is_left_out_whole_where_a_new_clause_went_in_since(self):
+        from tests.test_fifth_review import reject
+
+        first, end = P("The Affiliate covenants reject the Specification in accordance with law."), P("Signed by the parties.")
+        rest = " to the extent permitted the Equipment must assign the Specification after reasonable consultation."
+        clause = P("The", Ins(" forthwith", "Prior"), " Personnel must indemnify the Invoice" + rest)
+        old = docx(first, clause, end)
+        current = docx(first, P("The Milestone covenants indemnify the Territory upon written request."), clause, end)
+        copy = docx(first, P("The", Ins(" forthwith", "Prior"), " Personnel must indemnify the Invoice"), P(rest), end)
+        result = combine(("now", current), [MergeInput("ben.docx", copy, "Ben")], {"old": old}, when=WHEN)
+        self.assertEqual(reject(result.docx, "Ben"), reject(current, "Ben"))
+        self.assertTrue(result.report["unplaced"])
+
+
+class Replies(unittest.TestCase):
+    def test_a_reply_on_words_that_now_start_with_a_new_word_ends_where_the_copy_ends_it(self):
+        from tests.fixtures import Comment
+        from tests.test_last_review import W, xml
+
+        ins = f'<w:ins w:id="901" w:author="Anne" w:date="2026-11-01T00:00:00Z">{run(" materially")}</w:ins>'
+        tail = run(" notify the Dispute on each quarter day.")
+
+        def clause(ids, changed):
+            starts = "".join(f'<w:commentRangeStart w:id="{n}"/>' for n in ids)
+            ends = "".join(f'<w:commentRangeEnd w:id="{n}"/><w:r><w:commentReference w:id="{n}"/></w:r>' for n in ids)
+            words = (struck("The", "Anne", 1) + ins) if changed else run("The")
+            return P(Raw(starts + words + run(" Publicity shall") + ends + tail))
+
+        asked = [Comment(0, "Olga", "Who serves?")]
+        current = docx(clause([0], False), P("Second clause stays as it is."), comments=asked)
+        copy = docx(clause([0, 1], True), P("Second clause stays as it is."), comments=asked + [Comment(1, "Anne", "The Publicity does.", parent=0)])
+        result = combine(("now", current), [MergeInput("anne.docx", copy, "Anne")], {}, when=WHEN)
+        replies = [c.get(W + "id") for c in xml(result.docx, "word/comments.xml") if c.get(W + "author") == "Anne"]
+        self.assertEqual(len(replies), 1)
+        body = xml(result.docx)
+        end = next(e for e in body.iter(W + "commentRangeEnd") if e.get(W + "id") == replies[0])
+        words = []
+        for node in next(body.iter(W + "p")).iter(W + "t", W + "commentRangeEnd"):
+            if node is end:
+                break
+            if node.tag == W + "t":
+                words.append(node.text)
+        self.assertTrue("".join(words).endswith("Publicity shall"), "".join(words))

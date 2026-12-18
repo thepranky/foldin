@@ -737,11 +737,15 @@ class _Writer:
         def half(item):
             return isinstance(item, ParaInsert) and any(
                 normalize(item.text)[0] == words and words.strip()
-                and item.story == key.rsplit(":", 1)[0] and para_index(key) - para_index(item.after_key) in ((0, -1) if item.before else (0, 1))  # just before or after it
+                and item.story == key.rsplit(":", 1)[0] and abs(para_index(key) - para_index(item.after_key) - (0 if item.before else 0.5)) <= 2  # near it: clauses may be added between
                 for key, words in cut.get(item.input, ()))
 
         unplaced += [Unplaced(i.input, i.author, i.story, i.after_key, i.text, "open tracked change") for i in placed if half(i)]
         placed = [i for i in placed if not half(i)]
+        # Also when it clashes with a clause the current version has new there.
+        unplaced += [Unplaced(m.input, m.author, m.story, m.after_key, m.text, "open tracked change")
+                     for c in collisions if c.members and all(half(m) for m in c.members) for m in c.members]
+        collisions = [c for c in collisions if not (c.members and all(half(m) for m in c.members))]
         self.plan.placed, self.plan.collisions, self.plan.unplaced = placed, collisions, unplaced
 
     # Text changes -----------------------------------------------------
@@ -1485,7 +1489,11 @@ class _Writer:
             # Where the comment's place is now: moved on by the changes written before it.
             moved = sum(len(op.text) - (op.end - op.start) for op in text_ops.get(item.para_key, [])
                         if isinstance(op, Edit) and op.end <= item.start and (op.start, op.end) != (item.start, item.end))
-            found = [k for k in range(len(text)) if text.startswith(item.new_words, k)]
+            words = item.new_words
+            found = [k for k in range(len(text)) if text.startswith(words, k)]
+            if not found and words.strip() != words:  # a space at either end may have been left out, at the start of a clause
+                words = words.strip()
+                found = [k for k in range(len(text)) if words and text.startswith(words, k)]
             if not found:
                 # The words didn't go in: the comment stays on the ones they would have replaced.
                 paragraph.split_at(item.end + moved)
@@ -1496,8 +1504,8 @@ class _Writer:
             # The same words may be there more than once: the ones with what the copy has before them, then the nearest.
             at = min(found, key=lambda k: (-_shared_end(text[:k], item.words_after), abs(k - item.start - moved)))
             # The comment may be on some of the new words only: its ends go among them, and its mark after them all.
-            paragraph.place_after_offset(at + len(item.new_words), [reference])
-            paragraph.place_after_offset(at + len(item.new_words), [end], in_revision=True)
+            paragraph.place_after_offset(at + len(words), [reference])
+            paragraph.place_after_offset(at + len(words), [end], in_revision=True)
             paragraph.place_after_offset(at, [start], in_revision=True)
 
     def mark_among_new_words(self, text_ops):
