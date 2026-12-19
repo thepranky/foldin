@@ -131,6 +131,19 @@ def _label(row):
     return normalize(" ".join(p.text for p in _flat(row.cells[0])))[0].strip() if row.cells else ""
 
 
+def _in_order(pairs):
+    """The longest run of ``pairs`` (i, j) whose j go up as the i do; of equally long ones, the first."""
+    best = []  # best[k]: the run of length k + 1 that ends lowest
+    for pair in pairs:
+        k = next((k for k, run in enumerate(best) if run[-1][1] >= pair[1]), len(best))
+        run = (best[k - 1] if k else []) + [pair]
+        if k == len(best):
+            best.append(run)
+        elif run[-1][1] < best[k][-1][1]:
+            best[k] = run
+    return best[-1] if best else []
+
+
 def _aligned_by_name(base_items, copy_items, name_of, doubtful=None, body_of=None):
     """``align``, keeping items named alike together: rows by their first cell ("Lake", "Fen"), tables by the line
     before them ("Storage schedule for Lake"). When one is added at the top and another taken out at the bottom, and
@@ -141,6 +154,15 @@ def _aligned_by_name(base_items, copy_items, name_of, doubtful=None, body_of=Non
     names = [[name_of(x) for x in items] for items in (base_items, copy_items)]
     unique = [{x for x in side if x and side.count(x) == 1} for side in names]
     named = unique[0] & unique[1]
+    if body_of is not None:
+        # A table word for word the same on both sides, and on neither twice, is the same table, whatever the line
+        # before it says: a look-alike put in above it under that line is another one.
+        bodies = [[body_of(x) for x in items] for items in (base_items, copy_items)]
+        same = [(i, bodies[1].index(x)) for i, x in enumerate(bodies[0]) if x and bodies[0].count(x) == 1 and bodies[1].count(x) == 1]
+        if any(a == "pair" and body_of(b) != body_of(c) and (base_items.index(b), copy_items.index(c)) not in same
+               and any(i == base_items.index(b) or j == copy_items.index(c) for i, j in same) for a, b, c in found):
+            if [j for _, j in same] == sorted(j for _, j in same):
+                return _anchored(base_items, copy_items, same, doubtful)
     if not any(a == "pair" and name_of(b) != name_of(c) and (name_of(b) in named or name_of(c) in named) for a, b, c in found):
         return found
     anchors = [(i, names[1].index(x)) for i, x in enumerate(names[0]) if x in named]
@@ -160,7 +182,17 @@ def _aligned_by_name(base_items, copy_items, name_of, doubtful=None, body_of=Non
         anchors = [(i, j) for i, j in anchors
                    if alike(bags[0][i], bags[1][j]) >= max(max(alike(x, bags[1][j]) for x in bags[0]), max(alike(bags[0][i], y) for y in bags[1]))]
     if [j for _, j in anchors] != sorted(j for _, j in anchors):
-        return found  # reordered: the moves are another matter
+        if body_of is not None:
+            return found  # tables reordered: the moves are another matter
+        # Rows reordered (sorted, or one moved): the most that are still in order stay paired, the others are moved.
+        anchors = _in_order(anchors)
+    return _anchored(base_items, copy_items, anchors, doubtful)
+
+
+def _anchored(base_items, copy_items, anchors, doubtful):
+    """``align`` between ``anchors``, pairs (i, j) in order that are taken as the same item."""
+    from foldin.changes import align
+
     out, i, j, previous = [], 0, 0, None
     for ai, aj in [*anchors, (len(base_items), len(copy_items))]:
         for action, b, c in align(base_items[i:ai], copy_items[j:aj], doubtful):

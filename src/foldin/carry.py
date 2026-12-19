@@ -16,6 +16,7 @@ from lxml import etree
 
 from foldin.changes import (
     PLAIN,
+    WORD,
     ChangeSet,
     Collision,
     Edit,
@@ -492,7 +493,41 @@ def _rival_clauses(out, fresh, added, base_paras, pairings, current):
                 break
 
 
-def _carry_moved(out, gone, changes, base, base_paras, added, current):
+def _rows_and_paras(view, paras):
+    """[(words, first paragraph)] of each table row and each paragraph outside tables, in ``view``."""
+    rows, out = {}, []
+    for para in paras:
+        if para.in_table:
+            rows.setdefault(next(para.element(view.stories[para.story]).iterancestors(W + "tr")), []).append(para)
+        else:
+            out.append((_wording(para.text), para))
+    return out + [(_wording(" | ".join(p.text for p in cells)), cells[0]) for cells in rows.values()]
+
+
+def _wording(text):
+    """The words of ``text``, apart from how they are set out: a row reads the same as a clause with its cells' words."""
+    return " ".join(w.lower() for w in WORD.findall(normalize(text)[0]))
+
+
+def _still_there(gone, row_of, base, base_paras, pairings, current):
+    """Deletions of words the current version still has, more times than the clauses or rows paired with them: it
+    has them somewhere else, moved, sorted or split since. {id(item): the current paragraph they begin}"""
+    now = _rows_and_paras(current, [p for story in current.stories.values() for p in story.paras])
+    was = _rows_and_paras(base, list(base_paras.values()))
+    kept = Counter(words for words, para in was if para.key in pairings)
+    left = {}
+    for words, para in now:
+        left.setdefault(words, []).append(para)
+    out = {}
+    for item in gone:
+        words = _wording(" | ".join(row_of[item.row]) if item.row else base_paras[item.para_key].text)
+        # A one-word label ("Name:") comes and goes without being moved: taking it out is no move.
+        if len(words.split()) > 1 and len(left.get(words, ())) > kept[words]:
+            out[id(item)] = left[words][-1]
+    return out
+
+
+def _carry_moved(out, gone, changes, base, base_paras, added, current, pairings=None):
     """Clauses and rows this person took out that the current version has somewhere else.
 
     If they moved it too, the current version's place and wording stand, and
@@ -511,6 +546,8 @@ def _carry_moved(out, gone, changes, base, base_paras, added, current):
         if para.in_table:
             table_rows.setdefault(next(para.element(base.stories[para.story]).iterancestors(W + "tr")), []).append(para.text)
     old |= {normalize(" | ".join(cells))[0] for cells in table_rows.values()}
+    elsewhere = _still_there(gone, row_of, base, base_paras, pairings or {}, current)
+    reported = set()
     likely = {}  # (the block, its words, did the old version have them, is it a row or table)
     for row in blocks:
         plain, paras = normalize(row[0])[0], _paras_of(row[1])
@@ -522,6 +559,11 @@ def _carry_moved(out, gone, changes, base, base_paras, added, current):
         kinds = [row for row, plain, stood, cells in likely.values() if cells == bool(item.row) and (not stood or plain == wanted)]
         moved = nearest(text, kinds)
         if moved is None:
+            own = {_wording(i.text) for i in changes.edits if isinstance(i, ParaInsert)}
+            if (now := elsewhere.get(id(item))) is not None and (not item.row or item.row not in reported) and _wording(text) not in own:
+                # Not among what was added since, but there: moved with its table, sorted, or split off. Not to be lost.
+                reported.add(item.row)
+                out.unplaced.append(Unplaced(item.input, item.author, now.story, now.key, text, "deleted", "the current version has it somewhere else"))
             continue
         del likely[id(moved)]
         wording, block, gap = moved
@@ -677,7 +719,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         row = (item, hit)
         sequence[id(row)] = len(sequence)  # where it is in the copy, for wordings that gather several people's rows
         by_para.setdefault((item.para_key, item.author), (pairing, []))[1].append(row)
-    _carry_moved(out, gone, changes, base, base_paras, added, current)
+    _carry_moved(out, gone, changes, base, base_paras, added, current, pairings)
     _rival_clauses(out, fresh, added, base_paras, pairings, current)
     _drop_returns(out, current_paras, current)
     # A colleague's deletion that somebody typed over in the same copy goes with their new words: the two are one replacement.

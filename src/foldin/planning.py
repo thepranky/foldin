@@ -165,6 +165,11 @@ def _row_moved_to(changes, row, text):
     same = next((i for i, words in rows if words == text), None)
     if same is not None:
         return same
+    # Or moved with its whole table, or into a new one: its cells in a row of a table put in.
+    tables = [i for i in changes if isinstance(i, ParaInsert) and i.kind == "table"]
+    inside = next((i for i in tables if f" | {text} | " in f" | {normalize(i.text)[0]} | "), None)
+    if inside is not None:
+        return inside
     cells = text.split(" | ")
 
     def alike(words):

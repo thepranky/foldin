@@ -48,9 +48,13 @@ def _paragraphs(view, *, accepted=False):
     for name, story in _in_order(view, named=True):
         if name in tracked:
             continue
+        before = None
         for p in story.paras:
             # A clause or row added with tracking is not there with the changes rejected; one struck out, with them accepted.
-            if accepted and getattr(p, "struck_out", False) or not accepted and p.text and not p.original:
+            # Added: a mark put in with it, its own or the one before. Words typed on a blank line leave the blank line.
+            added = p.mark_inserted or before is not None and before.mark_inserted or not hasattr(p, "mark_inserted")
+            before = p
+            if accepted and getattr(p, "struck_out", False) or not accepted and p.text and not p.original and added:
                 continue
             # A blank line put in with tracking, or one struck out: no words to say so, but the mark does.
             if not p.text.strip() and not p.original.strip() and (p.mark_inserted if not accepted else p.mark_deleted_by is not None):
@@ -157,6 +161,24 @@ def _grown_from(version, copy):
     # with most of them word for word.
     lines, at = [line for line in version if line.strip()], iter(copy)
     return len(kept) >= GROWN_FROM_LINES and (all(line in at for line in lines) or _every_clause_kept(lines, copy))
+
+
+def _rearranged(version, copy):
+    """Is the copy like the version once its paragraphs are put back in the version's order: a schedule cut and pasted
+    to the end, with the usual edits besides? Each paragraph the version has word for word goes to its place there; the
+    copy's own go with the one before them."""
+    places, left, at = [], {}, -1
+    for k, p in enumerate(version):
+        left.setdefault(p, []).append(k)
+    for p in copy:
+        if left.get(p):
+            at = left[p].pop(0)
+        places.append(at)
+    back = [p for _, _, p in sorted((place, k, p) for k, (place, p) in enumerate(zip(places, copy)))]
+    if back == copy or sum(len(_words(p)) for p in version) < GROWN_FROM:
+        return False
+    differ, total = distance(back, version)
+    return bool(total) and 1 - differ / total >= UNRELATED_BELOW
 
 
 SAME_IDS = 3  # paragraphs at least: so few ids alike could be chance
@@ -337,7 +359,7 @@ def match_base(copy, versions) -> BaseMatch:
     candidates = [(version_id, similarity) for version_id, _, similarity, _ in rows]
     closest = dict(versions).get(rows[0][0]) if rows else None
     if not rows or rows[0][2] < UNRELATED_BELOW and not _grown_from(texts[rows[0][0]], target) and not _grown_from(target, texts[rows[0][0]]) \
-            and not _same_paragraphs(closest, copy):
+            and not _same_paragraphs(closest, copy) and not _rearranged(texts[rows[0][0]], target):
         return BaseMatch("unrelated", None, candidates)
     twins = [(v, s) for v, _, s, _ in rows[1:] if texts[v] == texts[rows[0][0]]]
     if twins:  # the closest version has the same words as another
@@ -349,6 +371,12 @@ def match_base(copy, versions) -> BaseMatch:
             # reviewer who rewrote or cut a lot of the other one, or who undid this one's changes. Or the copy has
             # cut all of what tells them apart. Not to be guessed.
             return BaseMatch("ambiguous", None, candidates[:2])
+        for k, row in enumerate(rows[2:], 2):
+            # Any later version too: the next nearest by count may be an older one, and the one the copy keeps the
+            # words of a newer one that added a clause the reviewer then cut.
+            ours, theirs = _kept_from(texts[rows[0][0]], texts[row[0]], target)
+            if theirs and not ours:
+                return BaseMatch("ambiguous", None, [candidates[0], candidates[k]])
         between = distance(texts[rows[0][0]], texts[rows[1][0]])[0]
         if rows[1][3] - rows[0][3] < CLOSE_CALL_SHARE * between and abs(rows[1][1] - rows[0][1]) < CLOSE_CALL_SHARE * between:
             return BaseMatch("ambiguous", None, candidates[:2])
