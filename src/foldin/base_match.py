@@ -200,7 +200,10 @@ def distance(a, b, *, ordered=False):
     counts words out of order as differing too."""
     differ, total = 0, 0
     # In a long document, lines found all over it (a price in every row) only slow the line-up, so they don't lead it.
-    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b).get_opcodes():
+    from foldin.changes import _realigned
+
+    # Lines said many times ("Not used.", blank lines) pull a plain line-up out of step: the one the merge uses.
+    for tag, i1, i2, j1, j2 in _realigned(SequenceMatcher(None, a, b).get_opcodes(), a, b):
         # Spaces are in every document, so they say nothing about whether this is a copy of it.
         ta, tb = _words(" ".join(a[i1:i2])), _words(" ".join(b[j1:j2]))
         if tag == "replace" and i2 - i1 != j2 - j1:

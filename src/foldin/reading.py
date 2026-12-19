@@ -88,6 +88,7 @@ class Para:
     objects: int = 0
     # Author of a tracked deletion of the paragraph mark, if any.
     mark_deleted_by: str | None = None
+    mark_inserted: bool = False  # the paragraph mark was put in with tracking: a new paragraph, not words in an old one
     # Paragraph style and list level, compared to report paragraph formatting changes.
     style: str = ""
     level: str = ""
@@ -326,6 +327,7 @@ def _read_paragraph(paragraph, story, index, anchors, automatic=frozenset(), pat
                 deleted=[DeletedSpan(o, t, a, d) for o, t, a, d, _ in deleted], in_revision=in_revision, numbered=numbered,
                 element_path=path, formats=formats, runs=runs, notes=notes, automatic=auto, in_table=in_table, objects=objects,
                 mark_deleted_by=mark.get(W + "author", "") if mark is not None else None,
+                mark_inserted=paragraph.find(f"{W}pPr/{W}rPr/{W}ins") is not None,
                 style=_value(paragraph.find(W + "pPr"), "pStyle"), level=_value(paragraph.find(f"{W}pPr/{W}numPr"), "ilvl"),
                 list_number=_value(paragraph.find(f"{W}pPr/{W}numPr"), "numId") or None)
 

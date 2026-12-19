@@ -19,6 +19,18 @@ class OpenInsertions(unittest.TestCase):
         self.assertNotIn("promptly", "".join("".join(m.itertext()) for m in xml(result.docx).iter(W + "ins") if m.get(W + "author") == "Ben"))
 
 
+    def test_a_word_cut_short_just_before_an_open_insertion_in_a_copy_of_an_older_version_does_not_repeat_it(self):
+        head, tail = "Unless otherwise agreed each", " the Schedule sets out the Fees."
+        v1 = docx(P(head + " repayment", Ins(" promptly", "Prior"), tail), P("Second clause stays as it is."))
+        v2 = docx(P(head + " repayment", Ins(" promptly", "Prior"), tail), P("Second clause, changed since."))
+        for old, new in (("repayment", "payment"), ("repayment", "pay")):
+            with self.subTest(new):
+                ben = docx(P(head + " ", Del(old, "Ben"), Ins(new, "Ben"), Ins(" promptly", "Prior"), tail), P("Second clause stays as it is."))
+                result = combine(("v2", v2), [MergeInput("ben.docx", ben, "Ben", "v1")], {"v1": v1, "v2": v2}, when=WHEN)
+                self.assertEqual(text_of(result.docx)[0], text_of(ben)[0])
+                self.assertNotIn("promptly", "".join("".join(m.itertext()) for m in xml(result.docx).iter(W + "ins") if m.get(W + "author") == "Ben"))
+
+
 class RepeatedClauses(unittest.TestCase):
     NOT_USED = "Not used."
     CLAUSES = ["Definitions and interpretation are set out in Schedule 1.", NOT_USED, NOT_USED,

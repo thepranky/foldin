@@ -7,6 +7,7 @@ row, never as a few stray paragraphs.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
 
@@ -205,19 +206,20 @@ class _Labelled:
     label: str = ""
 
 
-def _labelled(blocks):
+def _labelled(blocks, struck=(), names=None):
     out, label = [], ""
     for block in blocks:
         if isinstance(block, Table):
+            label = names.pop(0) if names else label
             out.append(_Labelled(block, f"{label}\n{block.text}" if label else block.text, label))
         else:
-            label = block.text
+            # A table is still named by the line before it when that line is struck out.
+            label = getattr(block, "original", block.text) if block.key in struck else block.text
     return out
 
 
-def _steps(base, copy, previous, in_cell):
-
-    ours, theirs = _labelled(base), _labelled(copy)
+def _steps(base, copy, previous, in_cell, names=None):
+    ours, theirs = _labelled(base), _labelled(copy, names=list(names) if names else None)
     out, i, j = [], 0, 0
     pairs = [(b.table, c.table) for action, b, c in _aligned_by_name(ours, theirs, lambda x: x.label, body_of=lambda x: x.table.text)
              if action == "pair"]
@@ -265,4 +267,22 @@ def newly_struck(base_story, copy_story):
 
 def line_up(base_story, copy_story, skip=()):
     """Steps that turn ``base_story`` into ``copy_story``, leaving out the copy's paragraphs in ``skip``."""
-    return _steps(blocks(base_story), blocks(copy_story, skip), None, False)
+    kept = {p.key for p in _flat(blocks(copy_story, skip))}
+    said = Counter(" ".join(p.text.split()) for p in _flat(blocks(base_story)))
+    every = blocks(copy_story)
+    struck = [" ".join(getattr(p, "original", p.text).split()) for p in _flat(every) if p.key not in kept]
+    in_rows = any(p.key not in kept for p in _flat(b for b in every if isinstance(b, Table)))
+    if in_rows or not any(said[line] > 1 for line in struck):
+        theirs = blocks(copy_story, skip)
+        names = [x.label for x in _labelled(every, skip)]
+        tables = sum(isinstance(block, Table) for block in theirs)
+        return _steps(blocks(base_story), theirs, None, False, names if len(names) == tables else None)
+    # Among clauses that read alike, the struck-out paragraphs stay in the line-up, at their places, so that the one
+    # struck out is the one that faces it; then they come out again.
+    out = []
+    for step in _steps(blocks(base_story), every, None, False, [x.label for x in _labelled(every, skip)]):
+        if step.copy is None or getattr(step.copy, "key", None) in kept or step.action not in {"pair", "insert"}:
+            out.append(step)
+        elif step.action == "pair":
+            out.append(Step("delete", step.base, in_cell=step.in_cell))
+    return out

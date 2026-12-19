@@ -931,6 +931,7 @@ def _slid(opcodes, a, b, doubtful=None):
 
 
 REALIGN_CELLS = 2500  # the most line pairs one stretch is scored over
+REALIGN_REWORDED = 0.7  # as alike as this, a line counts as another reworded when lining up a stretch
 
 
 def _best_line_up(a, b, score):
@@ -965,7 +966,8 @@ def _realigned(opcodes, a, b):
         if x == y:
             return 2
         if (x, y) not in known:
-            known[x, y] = 1 if x.strip() and y.strip() and similarity(x, y) >= PAIR_SIMILARITY else 0
+            alike = similarity(x, y) if x.strip() and y.strip() else 0
+            known[x, y] = 1 if alike >= REALIGN_REWORDED else 0.5 if alike >= PAIR_SIMILARITY else 0
         return known[x, y]
 
     ops, out, k = list(opcodes), [], 0
@@ -976,7 +978,7 @@ def _realigned(opcodes, a, b):
             continue
         end = k  # on across lines the same on both sides that stand more than once, to the last change after them
         n = k + 1
-        while n < len(ops) and (ops[n][0] != "equal" or all(count_a[line] > 1 for line in a[ops[n][1]:ops[n][2]])):
+        while n < len(ops) and (ops[n][0] != "equal" or all(count_a[line] > 1 or count_b[line] > 1 for line in a[ops[n][1]:ops[n][2]])):
             if ops[n][0] != "equal":
                 end = n
             n += 1
@@ -1014,7 +1016,7 @@ def _realigned(opcodes, a, b):
 TWIN_REWORDED = 0.6  # as alike as this to one of the alike lines, a line is that line reworded
 
 
-def _faced(opcodes, a, b):
+def _faced(opcodes, a, b, rows=False):
     """Lines put in, lines that read alike, and one of them taken out (or the other way about): the comparison faced
     the first of the alike lines with the copy's, but the lines put in face the ones taken out. Before an ordinary
     line the comparison does this itself; before a table, at the end, or before a line changed too, it cannot."""
@@ -1027,11 +1029,14 @@ def _faced(opcodes, a, b):
             # Only lines taken out: where the copy has a rewording of them beyond, they still face it.
             m = next((m for m in range(min(j2 - j1, k2 - k1), 0, -1) if a[e1:e2] == a[e1 + m:e2 + m]), 0)
             m = m if all(similarity(a[e1], line) < TWIN_REWORDED for line in b[l1:l2]) else 0
+            # And only for a rewording of them put in (or a blank row filled in): a new clause beside alike ones is a new clause.
+            m = m if rows and not WORD.search(a[e1]) or any(similarity(a[e1], line) >= TWIN_REWORDED for line in b[j1:j2]) else 0
             if m:  # the base's alike lines move along by m: the first m face what was put in
                 ops[k - 1:k + 2] = [["replace", e1, e1 + m, j1, j2], ["equal", e1 + m, e2 + m, f1, f2], [t3, e2 + m, k2, l1, l2]]
         elif t1 == "delete" and t3 in {"insert", "replace"}:
             m = next((m for m in range(min(i2 - i1, l2 - l1), 0, -1) if b[f1:f2] == b[f1 + m:f2 + m]), 0)
             m = m if all(similarity(line, b[f1]) < TWIN_REWORDED for line in a[k1:k2]) else 0
+            m = m if rows and not WORD.search(b[f1]) or any(similarity(line, b[f1]) >= TWIN_REWORDED for line in a[i1:i2]) else 0
             if m:
                 ops[k - 1:k + 2] = [["replace", i1, i2, f1, f1 + m], ["equal", e1, e2, f1 + m, f2 + m], [t3, k1, k2, f2 + m, l2]]
     out = []
@@ -1139,8 +1144,18 @@ def align(base_paras, copy_paras, doubtful=None):
     olds = [out(p, text) for p, text in zip(base_paras, nb)]
     # A moved clause still reads like the old one, but its old place is the one that was struck out.
     places = [f"\0{position}" if getattr(p, "moved_here", False) else out(p, text) for position, (p, text) in enumerate(zip(copy_paras, nc))]
+    # A clause whose words were all changed with tracking still says, under them, which clause it was.
+    had = set(olds)
+    for k, p in enumerate(copy_paras):
+        before = normalize(getattr(p, "original", p.text))[0]
+        blank_filled = not before.strip() and not getattr(p, "mark_inserted", True)
+        if getattr(p, "in_table", False):  # rows are lined up by their cells, as they read now
+            continue
+        if (before.strip() or blank_filled) and places[k] not in had and before != places[k] and before in had and not getattr(p, "struck_out", False):
+            places[k] = before
     unsure = (set(), set())
-    for tag, i1, i2, j1, j2 in _faced(_slid(_realigned(_anchored(olds, places), olds, places), olds, places, unsure), olds, places):
+    rows = any(type(p).__name__ == "Row" for p in base_paras[:1])
+    for tag, i1, i2, j1, j2 in _faced(_slid(_realigned(_anchored(olds, places), olds, places), olds, places, unsure), olds, places, rows):
         if tag == "equal":
             for offset in range(i2 - i1):
                 if doubtful is not None and (i1 + offset in unsure[0] or j1 + offset in unsure[1]):
@@ -1719,7 +1734,8 @@ def _tracked_pieces(old_text, copy, start, end, cs, ce, spans):
         # The comparison may stop part way through somebody's tracked change, "500 per unit" for "750 per unit" read as
         # "500" for "750": to its end, the change may read true.
         far = ce
-        who = copy.inserted_by[ce - 1] if ce > cs else None  # to the end of that person's words, not into another's
+        # To the end of that person's words, not into another's.
+        who = copy.inserted_by[ce - 1] if ce > cs else copy.inserted_by[ce] if ce < len(copy.text) else None
         while far < len(copy.text) and copy.inserted_by[far] is not None and who in (None, copy.inserted_by[far]):
             far += 1
         wider = [s for s in copy.deleted if cs <= s.offset <= far]
@@ -2457,7 +2473,13 @@ def _stayed(old, new, base_paras, copy_paras, pairings):
     if was is None or now is None or new.para_key in pairings:
         return False
     words = normalize(was.text[old.start:old.end])[0]
-    return bool(words.strip()) and words == normalize(now.text[new.start:new.end])[0] and old.para_key not in {p.base.key for p in pairings.values()}
+    if not (words.strip() and words == normalize(now.text[new.start:new.end])[0] and old.para_key not in {p.base.key for p in pairings.values()}):
+        return False
+    # In the same place, after the same clause: a clause moved elsewhere is struck out here, comment and all.
+    same_story = [p for p in pairings.values() if p.base.story == was.story and p.copy.story == now.story]
+    before_now = max((p.base.index for p in same_story if p.copy.index < now.index), default=-1)
+    before_was = max((p.base.index for p in same_story if p.base.index < was.index), default=-1)
+    return before_now == before_was
 
 
 def _existing_comments(base, copy, pairings):
