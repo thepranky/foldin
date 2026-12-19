@@ -718,6 +718,47 @@ class _Writer:
                 unplaced.append(self._unplaced_for(item, "open tracked change"))
             else:
                 placed.append(item)
+        # New words in the name of somebody whose same words are open in the current version are those words read in
+        # the wrong place: whoever's copy it is, their changes to that clause are left out, not half made.
+        # Whoever has changes still open in the current version, inserted or struck out, words or note numbers.
+        open_people = {mark.get(W + "author") for element in self.elements.values() if element is not None
+                       for mark in element.iter(W + "ins", W + "del")} - {None, ""}
+
+        def copied(item):
+            if not isinstance(item, (Edit, NoteInsert)):
+                return False
+            owner = self.plan.inputs[item.input].author if item.input < len(self.plan.inputs) else None
+            names = {item.author, *(getattr(n, "author", None) for _, n in getattr(item, "notes", ()))}
+            return any(name in open_people and name != owner for name in names)
+
+        def brought(item):  # a new clause with somebody's open words in it, such as half of a clause split in two
+            if not isinstance(item, ParaInsert):
+                return False
+            owner = self.plan.inputs[item.input].author if item.input < len(self.plan.inputs) else None
+            marks = etree.fromstring(item.source_xml, parser=PARSER) if item.source_xml else None
+            names = {m.get(W + "author") for m in marks.iter(W + "ins", W + "del")} if marks is not None else set()
+            return any(name in open_people and name != owner for name in names)
+
+        for item in [i for i in placed if brought(i)]:
+            unplaced.append(Unplaced(item.input, item.author, item.story, item.after_key, item.text, "open tracked change"))
+            placed = [i for i in placed if i is not item]
+        misread = {(i.input, i.para_key) for i in placed if copied(i)}
+        if misread:
+            gone = [i for i in placed if isinstance(i, (Edit, NoteInsert)) and (i.input, i.para_key) in misread]
+            unplaced.extend(self._unplaced_for(i, "open tracked change") for i in gone)
+            placed = [i for i in placed if all(i is not g for g in gone)]
+        # The rest of the same change goes with it: words put in where words left out for an open change were to go
+        # would be the new words without the old ones taken out.
+        refused = [(i.input, i.para_key, i.start, i.end) for i in self.plan.placed
+                   if isinstance(i, Edit) and id(i) not in set(map(id, placed)) and not done(i)]
+        while refused:
+            beside = [i for i in placed if isinstance(i, Edit) and any(
+                (n, key) == (i.input, i.para_key) and i.start <= b and i.end >= a for n, key, a, b in refused)]
+            if not beside:
+                break
+            unplaced.extend(self._unplaced_for(i, "open tracked change") for i in beside)
+            placed = [i for i in placed if all(i is not b for b in beside)]
+            refused = [(i.input, i.para_key, i.start, i.end) for i in beside]
         for collision in self.plan.collisions:
             if collision.members and isinstance(collision.members[0], ParaInsert):
                 collisions.append(collision)
@@ -725,6 +766,12 @@ class _Writer:
                 unplaced.extend(self._unplaced_for(m, "open tracked change") for m in collision.members if not done(m))
             else:
                 collisions.append(collision)
+        # So too in a clash of new clauses, which goes on with the members left, if any.
+        unplaced += [Unplaced(m.input, m.author, m.story, m.after_key, m.text, "open tracked change")
+                     for c in collisions for m in c.members if brought(m)]
+        collisions = [c if not any(brought(m) for m in c.members) else replace(c, members=[m for m in c.members if not brought(m)])
+                      for c in collisions]
+        collisions = [c for c in collisions if c.members]
         # A clause split in two: its first part goes in as a new clause and is cut from the old one. Left out of the old
         # one for an open change there, it is left out as a new clause too, not put in twice.
         cut, kept = {}, set(map(id, placed))

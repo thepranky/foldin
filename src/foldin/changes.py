@@ -930,6 +930,36 @@ def _slid(opcodes, a, b, doubtful=None):
     return [tuple(op) for op in ops if op[1] != op[2] or op[3] != op[4]]
 
 
+TWIN_REWORDED = 0.6  # as alike as this to one of the alike lines, a line is that line reworded
+
+
+def _faced(opcodes, a, b):
+    """Lines put in, lines that read alike, and one of them taken out (or the other way about): the comparison faced
+    the first of the alike lines with the copy's, but the lines put in face the ones taken out. Before an ordinary
+    line the comparison does this itself; before a table, at the end, or before a line changed too, it cannot."""
+    ops = [list(op) for op in opcodes]
+    for k in range(1, len(ops) - 1):
+        (t1, i1, i2, j1, j2), (t2, e1, e2, f1, f2), (t3, k1, k2, l1, l2) = ops[k - 1], ops[k], ops[k + 1]
+        if t2 != "equal":
+            continue
+        if t1 == "insert" and t3 in {"delete", "replace"}:
+            # Only lines taken out: where the copy has a rewording of them beyond, they still face it.
+            m = next((m for m in range(min(j2 - j1, k2 - k1), 0, -1) if a[e1:e2] == a[e1 + m:e2 + m]), 0)
+            m = m if all(similarity(a[e1], line) < TWIN_REWORDED for line in b[l1:l2]) else 0
+            if m:  # the base's alike lines move along by m: the first m face what was put in
+                ops[k - 1:k + 2] = [["replace", e1, e1 + m, j1, j2], ["equal", e1 + m, e2 + m, f1, f2], [t3, e2 + m, k2, l1, l2]]
+        elif t1 == "delete" and t3 in {"insert", "replace"}:
+            m = next((m for m in range(min(i2 - i1, l2 - l1), 0, -1) if b[f1:f2] == b[f1 + m:f2 + m]), 0)
+            m = m if all(similarity(line, b[f1]) < TWIN_REWORDED for line in a[k1:k2]) else 0
+            if m:
+                ops[k - 1:k + 2] = [["replace", i1, i2, f1, f1 + m], ["equal", e1, e2, f1 + m, f2 + m], [t3, k1, k2, f2 + m, l2]]
+    out = []
+    for tag, i1, i2, j1, j2 in ops:
+        if i1 != i2 or j1 != j2:
+            out.append((tag if tag != "replace" or (i1 != i2 and j1 != j2) else "delete" if i1 != i2 else "insert", i1, i2, j1, j2))
+    return out
+
+
 def _in_step(a, b, count_a, count_b):
     """Opcodes for two lists that keep their shared lines in step, or None.
 
@@ -1029,7 +1059,7 @@ def align(base_paras, copy_paras, doubtful=None):
     # A moved clause still reads like the old one, but its old place is the one that was struck out.
     places = [f"\0{position}" if getattr(p, "moved_here", False) else out(p, text) for position, (p, text) in enumerate(zip(copy_paras, nc))]
     unsure = (set(), set())
-    for tag, i1, i2, j1, j2 in _slid(_anchored(olds, places), olds, places, unsure):
+    for tag, i1, i2, j1, j2 in _faced(_slid(_anchored(olds, places), olds, places, unsure), olds, places):
         if tag == "equal":
             for offset in range(i2 - i1):
                 if doubtful is not None and (i1 + offset in unsure[0] or j1 + offset in unsure[1]):
@@ -1295,9 +1325,10 @@ def _pair_edits(index, pairing, author, before, after):
             if base.text[moved[0]:moved[1]] == "".join(s.text for s in near):
                 spans = near
         others = [(to_raw(pairing.ib, len(base.text), o[1]), to_raw(pairing.ib, len(base.text), o[2])) for o in pairing.opcodes if o[0] != "equal"]
+        theirs_too = [(to_raw(pairing.ic, len(copy.text), o[3]), to_raw(pairing.ic, len(copy.text), o[4])) for o in pairing.opcodes if o[0] != "equal"]
         around, opened = _around_open(base, copy, start, end, cs, ce)
         first = len(edits)
-        pieces = [part for side in around for piece in _by_control(base, copy, *side, others) for part in _at_kept_notes(base, copy, *piece)]
+        pieces = [part for side in around for piece in _by_control(base, copy, *side, others, theirs_too) for part in _at_kept_notes(base, copy, *piece)]
         if len(around) > 1:
             spans = [s for s in copy.deleted if any(c1 <= s.offset <= c2 for _, _, c1, c2 in around) and (s.text, s.author) not in pending]
         for piece, inside in zip(pieces, _spans_of(base.text, pieces, spans)):
@@ -1432,7 +1463,7 @@ def _spans_of(old, pieces, spans):
     return out
 
 
-def _by_control(base, copy, start, end, cs, ce, others=()):
+def _by_control(base, copy, start, end, cs, ce, others=(), theirs_too=()):
     """A change across the edges of content controls, such as a currency, an amount and the words after them rewritten
     together, one piece in each control and one in the words between them: each control's new words replace its old
     ones, and no others. ``others``: the base's other changed places, which the pieces must stay clear of."""
@@ -1452,7 +1483,13 @@ def _by_control(base, copy, start, end, cs, ce, others=()):
     # To the edges of each control it touches, on both sides: then the words of each are compared with its own.
     lo, hi = min(start, ours[hit[0]][1]), max(end, ours[hit[-1]][2])
     clo, chi = min(cs, theirs[hit[0]][1]), max(ce, theirs[hit[-1]][2])
+    if 0 <= cs - (start - lo) and ce + (hi - end) <= len(copy.text) and base.text[lo:start] == copy.text[cs - (start - lo):cs] \
+            and base.text[end:hi] == copy.text[ce:ce + hi - end]:
+        # The words taken in on the base's side are the same in the copy: its side takes in as many.
+        clo, chi = min(cs - (start - lo), clo), max(ce + (hi - end), chi)
     if any(lo <= a < hi or lo < b <= hi for a, b in others if (a, b) != (start, end)):
+        return whole
+    if any(clo <= a < chi or clo < b <= chi for a, b in theirs_too if (a, b) != (cs, ce)):  # nor the copy's
         return whole
 
     def cut(spans, a, b):  # (name, start, end) for each control and each stretch between them

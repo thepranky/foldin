@@ -222,14 +222,39 @@ def _kept_from(a, b, copy):
     copy has exactly as one of them has it came from that one; the reviewer's own rewrites match neither.
     """
     have, in_a, in_b = Counter(copy), Counter(a), Counter(b)
+    rewritten = [p for p in dict.fromkeys(copy) if p not in in_a and p not in in_b]  # the copy's own wordings
     ours = theirs = 0
     for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         if tag == "equal":
             continue
         # More times in the copy than the other version has it: a heading said in every section is no sign.
-        ours += sum(1 for p in set(a[i1:i2]) - set(b[j1:j2]) if p.strip() and have[p] > in_b[p])
-        theirs += sum(1 for p in set(b[j1:j2]) - set(a[i1:i2]) if p.strip() and have[p] > in_a[p])
+        mine = sum(1 for p in set(a[i1:i2]) - set(b[j1:j2]) if p.strip() and have[p] > in_b[p])
+        other = sum(1 for p in set(b[j1:j2]) - set(a[i1:i2]) if p.strip() and have[p] > in_a[p])
+        if not mine and not other and tag == "replace" and i2 - i1 == j2 - j1:
+            # Reworded by the reviewer too: their wording is nearer the one they started from.
+            for x, y in zip(a[i1:i2], b[j1:j2]):
+                vote = _nearer(x, y, rewritten)
+                mine, other = mine + (vote < 0), other + (vote > 0)
+        ours, theirs = ours + mine, theirs + other
     return ours, theirs
+
+
+def _nearer(x, y, rewritten):
+    """-1 if the copy's rewording of a paragraph that reads ``x`` in one version and ``y`` in the other is nearer x,
+    1 if nearer y, 0 if neither or it has none."""
+    wx, wy = _words(x), _words(y)
+    found = None
+    for p in rewritten:
+        wp = _words(p)
+        share = max(_matched(wp, wx)[1] / max(len(wx), 1), _matched(wp, wy)[1] / max(len(wy), 1))
+        if share >= TRACE_SHARE and (found is None or share > found[0]):
+            found = (share, wp)
+    if found is None:
+        return 0
+    wp = found[1]
+    off_x = len(wp) + len(wx) - 2 * _matched(wp, wx)[1]
+    off_y = len(wp) + len(wy) - 2 * _matched(wp, wy)[1]
+    return (off_x > off_y) - (off_x < off_y)
 
 
 TRACE_SHARE = 0.5  # of a clause's words that a clause of the copy must have to be what is left of it
