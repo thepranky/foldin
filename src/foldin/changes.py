@@ -930,6 +930,87 @@ def _slid(opcodes, a, b, doubtful=None):
     return [tuple(op) for op in ops if op[1] != op[2] or op[3] != op[4]]
 
 
+REALIGN_CELLS = 2500  # the most line pairs one stretch is scored over
+
+
+def _best_line_up(a, b, score):
+    """(total, [(i, j)]) of the pairs of lines, in order, with the highest total score; ``score`` of 0 cannot pair."""
+    n, m = len(a), len(b)
+    best = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            s = score(a[i], b[j])
+            best[i][j] = max(best[i + 1][j], best[i][j + 1], best[i + 1][j + 1] + s if s else 0)
+    pairs, i, j = [], 0, 0
+    while i < n and j < m:
+        s = score(a[i], b[j])
+        if s and best[i][j] == best[i + 1][j + 1] + s:
+            pairs.append((i, j))
+            i, j = i + 1, j + 1
+        elif best[i][j] == best[i + 1][j]:
+            i += 1
+        else:
+            j += 1
+    return best[0][0], pairs
+
+
+def _realigned(opcodes, a, b):
+    """Where lines that read alike stand several times, every line between them reworded can pull the line-up out of
+    step: one of the alike lines then faces another further on, and the lines between read as taken out and put in.
+    Over such a stretch, the line-up that pairs the most lines with themselves or their rewordings wins."""
+    count_a, count_b = Counter(a), Counter(b)
+    known = {}
+
+    def score(x, y):
+        if x == y:
+            return 2
+        if (x, y) not in known:
+            known[x, y] = 1 if x.strip() and y.strip() and similarity(x, y) >= PAIR_SIMILARITY else 0
+        return known[x, y]
+
+    ops, out, k = list(opcodes), [], 0
+    while k < len(ops):
+        if ops[k][0] == "equal":
+            out.append(ops[k])
+            k += 1
+            continue
+        end = k  # on across lines the same on both sides that stand more than once, to the last change after them
+        n = k + 1
+        while n < len(ops) and (ops[n][0] != "equal" or all(count_a[line] > 1 for line in a[ops[n][1]:ops[n][2]])):
+            if ops[n][0] != "equal":
+                end = n
+            n += 1
+        i1, i2, j1, j2 = ops[k][1], ops[end][2], ops[k][3], ops[end][4]
+        stretch = ops[k:end + 1]
+        repeated = any(count_a[line] > 1 for line in a[i1:i2]) or any(count_b[line] > 1 for line in b[j1:j2])
+        if not repeated or len(stretch) < 2 or (i2 - i1) * (j2 - j1) > REALIGN_CELLS:
+            out.extend(stretch)
+            k = end + 1
+            continue
+        now = sum(2 * (op[2] - op[1]) if op[0] == "equal" else _best_line_up(a[op[1]:op[2]], b[op[3]:op[4]], score)[0]
+                  for op in stretch if op[0] in {"equal", "replace"})
+        total, pairs = _best_line_up(a[i1:i2], b[j1:j2], score)
+        if total <= now:
+            out.extend(stretch)
+            k = end + 1
+            continue
+        i, j = i1, j1
+        for pi, pj in [*((i1 + x, j1 + y) for x, y in pairs), (i2, j2)]:
+            if i < pi or j < pj:
+                out.append(("replace" if i < pi and j < pj else "delete" if i < pi else "insert", i, pi, j, pj))
+            if pi < i2:
+                out.append(("equal" if a[pi] == b[pj] else "replace", pi, pi + 1, pj, pj + 1))
+            i, j = pi + 1, pj + 1
+        k = end + 1
+    merged = []
+    for op in out:
+        if merged and merged[-1][0] == op[0] and op[0] == "equal" and merged[-1][2] == op[1] and merged[-1][4] == op[3]:
+            merged[-1] = ("equal", merged[-1][1], op[2], merged[-1][3], op[4])
+        else:
+            merged.append(tuple(op))
+    return merged
+
+
 TWIN_REWORDED = 0.6  # as alike as this to one of the alike lines, a line is that line reworded
 
 
@@ -1059,7 +1140,7 @@ def align(base_paras, copy_paras, doubtful=None):
     # A moved clause still reads like the old one, but its old place is the one that was struck out.
     places = [f"\0{position}" if getattr(p, "moved_here", False) else out(p, text) for position, (p, text) in enumerate(zip(copy_paras, nc))]
     unsure = (set(), set())
-    for tag, i1, i2, j1, j2 in _faced(_slid(_anchored(olds, places), olds, places, unsure), olds, places):
+    for tag, i1, i2, j1, j2 in _faced(_slid(_realigned(_anchored(olds, places), olds, places), olds, places, unsure), olds, places):
         if tag == "equal":
             for offset in range(i2 - i1):
                 if doubtful is not None and (i1 + offset in unsure[0] or j1 + offset in unsure[1]):
@@ -1349,8 +1430,17 @@ def _at_kept_notes(base, copy, start, end, cs, ce):
     for note in getattr(copy, "notes", ()):
         at = had.get((note.kind, note.id))
         if at is not None and cs < note.offset < ce and start <= at <= end:
-            return [(start, at, cs, note.offset), *_at_kept_notes(base, copy, at, end, note.offset, ce)]
+            return [*_trimmed(base, copy, start, at, cs, note.offset), *_at_kept_notes(base, copy, at, end, note.offset, ce)]
     return [(start, end, cs, ce)]
+
+
+def _trimmed(base, copy, start, end, cs, ce):
+    """A part of a change, without what reads the same at either end: [] when it all does."""
+    while start < end and cs < ce and base.text[start] == copy.text[cs]:
+        start, cs = start + 1, cs + 1
+    while start < end and cs < ce and base.text[end - 1] == copy.text[ce - 1]:
+        end, ce = end - 1, ce - 1
+    return [(start, end, cs, ce)] if start < end or cs < ce else []
 
 
 def _control_spans(para):
@@ -1629,7 +1719,8 @@ def _tracked_pieces(old_text, copy, start, end, cs, ce, spans):
         # The comparison may stop part way through somebody's tracked change, "500 per unit" for "750 per unit" read as
         # "500" for "750": to its end, the change may read true.
         far = ce
-        while far < len(copy.text) and copy.inserted_by[far] is not None:
+        who = copy.inserted_by[ce - 1] if ce > cs else None  # to the end of that person's words, not into another's
+        while far < len(copy.text) and copy.inserted_by[far] is not None and who in (None, copy.inserted_by[far]):
             far += 1
         wider = [s for s in copy.deleted if cs <= s.offset <= far]
         at, before = undone(wider, cs, far)
@@ -2255,7 +2346,15 @@ def _note_moved(before, after, pairings):
     if pairing is None or pairing.base is not para:
         return True
     at = pairing.base_position(new.offset, end=True)
-    return bool(para.text[min(at, ref.offset):max(at, ref.offset)].strip())
+    if not para.text[min(at, ref.offset):max(at, ref.offset)].strip():
+        return False
+    # Inside a change, "Indemnity[1] shall" to "Indemnity[1]s must": where the words just before it read the same.
+    lead = min(NOTE_LEAD, ref.offset, new.offset)
+    inside = pairing.base_position(new.offset) <= ref.offset <= at
+    return not (inside and lead and para.text[ref.offset - lead:ref.offset] == copied.text[new.offset - lead:new.offset])
+
+
+NOTE_LEAD = 12  # characters before a note number that place it, when it sits inside a change
 
 
 def _note_changes(input, base, copy, package, pairings, holders, removed, new, edits, others, report, author, as_base, as_copy):
