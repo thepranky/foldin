@@ -581,10 +581,16 @@ def plan(current, changesets, inputs) -> MergePlan:
     depth_of = lambda key: sum(1 for a in paras[key].element(current.stories[paras[key].story]).iterancestors() if a.tag == W + "tbl")  # noqa: E731
     kept_rows = list(_keep_rows(changesets, depth_of))
     edits, collisions, comments, unplaced, others, links, seen, shared, twins, kept = [], [], [], [], [], [], {}, {}, {}, {}
+    unclear = {key: changes.input for changes in changesets for key in changes.unclear}
     for changes in sorted(changesets, key=lambda c: c.input):
         author = inputs[changes.input].author
         inputs[changes.input].duplicates += changes.duplicates
         for item in [*changes.edits, *changes.others]:
+            if isinstance(item, (Edit, ParaDelete)) and unclear.get(item.para_key, changes.input) != changes.input:
+                # Another copy changed clauses that read like this one beside it, and which of them it changed is a guess.
+                unplaced.append(Unplaced(changes.input, author, item.story, item.para_key, item.text if isinstance(item, Edit) else paras[item.para_key].text,
+                                         f"Change by {author}", "the clause reads like others nearby, so where it is now is unclear"))
+                continue
             identity = _identity(item)
             if identity in seen and seen[identity] != changes.input:
                 inputs[changes.input].duplicates += 1

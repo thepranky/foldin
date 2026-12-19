@@ -146,11 +146,19 @@ def _aligned_by_name(base_items, copy_items, name_of, doubtful=None, body_of=Non
     anchors = [(i, names[1].index(x)) for i, x in enumerate(names[0]) if x in named]
     if body_of is not None:
         # A name that is only the line before (a table's), moved since: it no longer names the same item.
-        from foldin.changes import similarity
+        from foldin.changes import WORD, similarity
 
         facing = {id(b): c for a, b, c in found if a == "pair"}
         anchors = [(i, j) for i, j in anchors if (other := facing.get(id(base_items[i]))) is None or other is copy_items[j]
                    or similarity(body_of(base_items[i]), body_of(copy_items[j])) >= similarity(body_of(base_items[i]), body_of(other))]
+        # Nor when another one's body is more like it: a new table put in under the same heading, above the old one.
+        bags = [[Counter(WORD.findall(body_of(x).lower())) for x in items] for items in (base_items, copy_items)]
+
+        def alike(x, y):
+            return 2 * sum((x & y).values()) / max(1, sum(x.values()) + sum(y.values()))
+
+        anchors = [(i, j) for i, j in anchors
+                   if alike(bags[0][i], bags[1][j]) >= max(max(alike(x, bags[1][j]) for x in bags[0]), max(alike(bags[0][i], y) for y in bags[1]))]
     if [j for _, j in anchors] != sorted(j for _, j in anchors):
         return found  # reordered: the moves are another matter
     out, i, j, previous = [], 0, 0, None

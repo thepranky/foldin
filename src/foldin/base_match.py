@@ -52,6 +52,9 @@ def _paragraphs(view, *, accepted=False):
             # A clause or row added with tracking is not there with the changes rejected; one struck out, with them accepted.
             if accepted and getattr(p, "struck_out", False) or not accepted and p.text and not p.original:
                 continue
+            # A blank line put in with tracking, or one struck out: no words to say so, but the mark does.
+            if not p.text.strip() and not p.original.strip() and (p.mark_inserted if not accepted else p.mark_deleted_by is not None):
+                continue
             row = next(p.element(story).iterancestors(W + "tr"), None) if hasattr(story, "elements") else None
             mark = row.find(f"{W}trPr/{W}{'del' if accepted else 'ins'}") if row is not None else None
             if mark is not None:
@@ -218,6 +221,11 @@ def distance(a, b, *, ordered=False):
     return differ, total
 
 
+def _paragraphs_apart(a, b):
+    """How many paragraphs, blank ones too, one list has that the other has not, in order."""
+    return len(a) + len(b) - 2 * sum(m.size for m in SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+
+
 def _kept_from(a, b, copy):
     """(places where versions ``a`` and ``b`` differ and the copy has a's paragraph word for word, and b's).
 
@@ -319,6 +327,13 @@ def match_base(copy, versions) -> BaseMatch:
     # "day 40, night 80" all down a long tariff) is further off than one with a word or two changed.
     rows = [(v, d, s, distance(target, texts[v], ordered=True)[0] if len(rows) > 1 else 0) for v, d, s, _ in rows]
     rows.sort(key=lambda row: (row[3], row[1]))
+    tied = [row for row in rows if row[1] == rows[0][1] and row[3] == rows[0][3] and not distance(texts[rows[0][0]], texts[row[0]])[0]]
+    if len(tied) > 1:
+        # The same words: versions that differ only in a blank line or two. Then the paragraphs tell them apart, or nothing.
+        apart = sorted((_paragraphs_apart(target, texts[row[0]]), n) for n, row in enumerate(tied))
+        if apart[0][0] == apart[1][0]:
+            return BaseMatch("ambiguous", None, [(row[0], row[2]) for row in tied])
+        rows.insert(0, rows.pop(rows.index(tied[apart[0][1]])))
     candidates = [(version_id, similarity) for version_id, _, similarity, _ in rows]
     closest = dict(versions).get(rows[0][0]) if rows else None
     if not rows or rows[0][2] < UNRELATED_BELOW and not _grown_from(texts[rows[0][0]], target) and not _grown_from(target, texts[rows[0][0]]) \

@@ -9,6 +9,7 @@ offsets are mapped back to the raw text.
 from __future__ import annotations
 
 import heapq
+import itertools
 import re
 from bisect import bisect_left
 from collections import Counter
@@ -378,6 +379,8 @@ class ChangeSet:
     others: list = field(default_factory=list)
     # Changes the current version already has.
     duplicates: int = 0
+    # Clauses that read alike, beside changes on both sides: which of them this copy kept is a guess.
+    unclear: set = field(default_factory=set)
 
 
 def normalize(raw):
@@ -930,6 +933,34 @@ def _slid(opcodes, a, b, doubtful=None):
     return [tuple(op) for op in ops if op[1] != op[2] or op[3] != op[4]]
 
 
+def _unclear_runs(ops, a, b, unsure):
+    """A run of lines that read alike between changes, where some of the alike lines beside it were changed but not
+    line for line: any of the alike lines might be the ones kept ("Not used." four times, a clause put in above and two of
+    them rewritten as one new clause)."""
+    for k in range(1, len(ops) - 1):
+        tag, i1, i2, j1, j2 = ops[k]
+        line = a[i1] if tag == "equal" else None
+        if line is None or any(x != line for x in a[i1:i2]) or ops[k - 1][0] == "equal" or ops[k + 1][0] == "equal":
+            continue
+
+        def loose(op, order, other):
+            """The alike lines beside the run that this op takes out or changes, not line for line (or line for line,
+            when the run's other side only puts in or takes out lines with words of the alike line, so that it could slide
+            that way)."""
+            t, x1, x2, y1, y2 = op
+            o, p1, p2, q1, q2 = other
+            if t == "replace" and x2 - x1 == y2 - y1 and (o == "replace" or not any(said & {w.lower() for w in WORD.findall(x)} for x in a[p1:p2] + b[q1:q2])):
+                return []
+            return list(itertools.takewhile(lambda i: a[i] == line, order))
+
+        before, after = ops[k - 1], ops[k + 1]
+        said = {w.lower() for w in WORD.findall(line)}
+        low, high = loose(before, range(before[2] - 1, before[1] - 1, -1), after), loose(after, range(after[1], after[2]), before)
+        if low and after[4] > after[3] or high and before[4] > before[3]:
+            unsure[0].update(range(min(low, default=i1), max(high, default=i2 - 1) + 1))
+            unsure[1].update(range(j1, j2))
+
+
 REALIGN_CELLS = 2500  # the most line pairs one stretch is scored over
 REALIGN_REWORDED = 0.7  # as alike as this, a line counts as another reworded when lining up a stretch
 
@@ -1029,14 +1060,15 @@ def _faced(opcodes, a, b, rows=False):
             # Only lines taken out: where the copy has a rewording of them beyond, they still face it.
             m = next((m for m in range(min(j2 - j1, k2 - k1), 0, -1) if a[e1:e2] == a[e1 + m:e2 + m]), 0)
             m = m if all(similarity(a[e1], line) < TWIN_REWORDED for line in b[l1:l2]) else 0
-            # And only for a rewording of them put in (or a blank row filled in): a new clause beside alike ones is a new clause.
-            m = m if rows and not WORD.search(a[e1]) or any(similarity(a[e1], line) >= TWIN_REWORDED for line in b[j1:j2]) else 0
+            # Where another line stands in for the one taken out, only a rewording of them put in (or a blank row filled
+            # in) faces them: a new clause beside alike ones is a new clause.
+            m = m if t3 != "replace" or rows and not WORD.search(a[e1]) or any(similarity(a[e1], line) >= TWIN_REWORDED for line in b[j1:j2]) else 0
             if m:  # the base's alike lines move along by m: the first m face what was put in
                 ops[k - 1:k + 2] = [["replace", e1, e1 + m, j1, j2], ["equal", e1 + m, e2 + m, f1, f2], [t3, e2 + m, k2, l1, l2]]
         elif t1 == "delete" and t3 in {"insert", "replace"}:
             m = next((m for m in range(min(i2 - i1, l2 - l1), 0, -1) if b[f1:f2] == b[f1 + m:f2 + m]), 0)
             m = m if all(similarity(line, b[f1]) < TWIN_REWORDED for line in a[k1:k2]) else 0
-            m = m if rows and not WORD.search(b[f1]) or any(similarity(line, b[f1]) >= TWIN_REWORDED for line in a[i1:i2]) else 0
+            m = m if t3 != "replace" or rows and not WORD.search(b[f1]) or any(similarity(line, b[f1]) >= TWIN_REWORDED for line in a[i1:i2]) else 0
             if m:
                 ops[k - 1:k + 2] = [["replace", i1, i2, f1, f1 + m], ["equal", e1, e2, f1 + m, f2 + m], [t3, k1, k2, f2 + m, l2]]
     out = []
@@ -1155,7 +1187,9 @@ def align(base_paras, copy_paras, doubtful=None):
             places[k] = before
     unsure = (set(), set())
     rows = any(type(p).__name__ == "Row" for p in base_paras[:1])
-    for tag, i1, i2, j1, j2 in _faced(_slid(_realigned(_anchored(olds, places), olds, places), olds, places, unsure), olds, places, rows):
+    ops = _faced(_slid(_realigned(_anchored(olds, places), olds, places), olds, places, unsure), olds, places, rows)
+    _unclear_runs(ops, olds, places, unsure)
+    for tag, i1, i2, j1, j2 in ops:
         if tag == "equal":
             for offset in range(i2 - i1):
                 if doubtful is not None and (i1 + offset in unsure[0] or j1 + offset in unsure[1]):
@@ -2050,7 +2084,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
     from foldin.leftovers import document_changes, paragraph_changes, table_layout_changed
     from foldin.structure import line_up, newly_struck
 
-    edits, others, unsupported, pairings, insert_anchor, struck_at = [], [], [], {}, {}, {}
+    edits, others, unsupported, pairings, insert_anchor, struck_at, unclear = [], [], [], {}, {}, {}, set()
     both_new = {c.para_key for c in copy.comments if ours(c, signed) and NEW_HERE in c.text}
     clashes = {c.para_key for c in copy.comments if ours(c, signed)}
     (base_package, before), (copy_package, after_details) = _details_of(base), _details_of(copy)
@@ -2190,6 +2224,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
             para.moved_here = _all_new(para) and normalize(para.text)[0] in removed
         steps, columns, struck = list(_rejoined(line_up(base_story, copy_story, gone), removed)), set(), {}
         deleted = {s.base.key for s in steps if s.action == "delete"}
+        unclear |= {s.base.key for s in steps if s.action == "pair" and s.doubtful}
         left = [(normalize(p.original)[0], p.index) for p in copy_story.paras if p.key in gone]
         for para in [s.base for s in steps if s.action == "delete"]:  # in order, since headings and blank lines repeat
             at = next((k for k, (text, _) in enumerate(left) if text == normalize(para.text)[0]), None)
@@ -2339,7 +2374,7 @@ def changes_for(input: int, base, copy, *, author: str, signed: str = SIGNED) ->
     for name, key, change, wording in document_changes(base, copy, base_package, copy_package, both):
         report(name, key, change, wording)
     comments, removed_comments, resolved = _new_comments(input, base, copy, pairings, insert_anchor, struck_at, signed, report)
-    return ChangeSet(input=input, edits=edits, comments=comments, unsupported=unsupported, others=others,
+    return ChangeSet(input=input, edits=edits, comments=comments, unsupported=unsupported, others=others, unclear=unclear,
                      ignored={"automatic_updates": automatic, "comments_removed": removed_comments, "comments_resolved": resolved, "spacing": spacing,
                               "typography": typography})
 

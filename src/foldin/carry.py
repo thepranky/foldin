@@ -806,6 +806,8 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         # Its clause is gone from the current version: say so, with the comment's words.
         out.unplaced.append(Unplaced(changes.input, comment.ref.author, anchor.story if anchor else "body", anchor.key if anchor else None,
                                      comment.ref.text, f"Comment by {comment.ref.author}", "paragraph removed since"))
+    # Which of the clauses that read alike the copy kept is a guess, so which they are now is too.
+    out.unclear = {pairings[key].base.key for key in changes.unclear if key in pairings and not pairings[key].doubtful}
     for item in changes.unsupported:
         key = item.para_key
         mapped = pairings[key].base.key if key in pairings else None
