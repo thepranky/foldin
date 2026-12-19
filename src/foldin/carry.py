@@ -41,6 +41,7 @@ from foldin.changes import (
     normalize,
     pair_stories,
     para_index,
+    piece_of,
     to_raw,
     unplaced_change,
 )
@@ -107,10 +108,53 @@ def _map(base, current):
                 before[old.key] = now.key if now is not None else None
             elif step.action in {"row_insert", "table_insert"}:
                 before.update({para.key: now.key if now is not None else None for para in old.paras})
+        _prefer_struck(current_story, old_story, pairings, before, new, shared)
         for block in sorted((b for b in new if _paras_of(b)), key=lambda b: _paras_of(b)[0].index):
             last = max((i for i in shared if i < _paras_of(block)[0].index), default=None)
             added.setdefault((current_name, current_story.paras[last].key if last is not None else None), []).append(block)
     return pairings, before, names, added
+
+
+def _prefer_struck(story, old_story, pairings, before, new, shared):
+    """With clauses struck out with tracking and put in elsewhere (moves still open), the line-up can pair a clause with
+    the copy put in, or with a clause like it, while the paragraph it is pairs with nothing. Pair each such clause with
+    the one paragraph nothing else has that reads exactly as it (struck out or untouched); what it leaves is new."""
+    if not any(not p.text.strip() and p.original.strip() for p in story.paras):
+        return
+    mine = {p.key for p in old_story.paras}
+
+    def exact(old):
+        words = normalize(old.text)[0].strip()
+        same = [p for p in story.paras if p.index not in shared and not p.in_table and words
+                and normalize(p.original)[0].strip() == words and (p.text == p.original or not p.text.strip())]
+        return same[0] if len(same) == 1 else None
+
+    def pair(old, was, doubtful=False):
+        nb, ib = normalize(was.text)
+        nc, ic = normalize(old.text)
+        pairings[old.key] = Pairing(was, old, nb, ib, nc, ic, char_opcodes(nb, nc, _before_review(was, ib)), doubtful)
+        before[old.key] = was.key
+        shared.add(was.index)
+        new[:] = [b for b in new if b is not was]
+
+    for _ in range(len(old_story.paras)):
+        moved = False
+        for old in old_story.paras:
+            if old.in_table or not old.text.strip():
+                continue
+            pairing = pairings.get(old.key)
+            if pairing is not None and (pairing.copy.key not in mine or normalize(pairing.base.original)[0].strip() == normalize(old.text)[0].strip()):
+                continue
+            was = exact(old)
+            if was is None:
+                continue
+            if pairing is not None:
+                shared.discard(pairing.base.index)
+                new.append(pairing.base)
+            pair(old, was, pairing.doubtful if pairing is not None else False)
+            moved = True
+        if not moved:
+            return
 
 
 def _ends_alike(a, b, enough=8):
@@ -165,6 +209,10 @@ def _stands(pairing, start, end):
     return True
 
 
+# A clause split since is looked for in this many paragraphs each side of the part it pairs with.
+SPLIT_PARTS = 3
+
+
 def _other_part(old, start, end, pairing, pairings, current, paired):
     """A clause split in two since, or joined to the one beside it: the current paragraph the old words at [start, end)
     stand in now, when it is not the one the clause pairs with. A pairing of the old clause with it, or None."""
@@ -173,10 +221,14 @@ def _other_part(old, start, end, pairing, pairings, current, paired):
     if not old.text.strip() or not at[0] < at[1] or pairing is not None and _stands(pairing, *at):
         return None
     if pairing is not None:
-        # Split: the paragraph beside the one it pairs with, which pairs with nothing.
+        # Split: the paragraphs beside the one it pairs with that pair with nothing, the nearest first.
         story = current.stories[pairing.base.story]
-        near = [story.paras[i] for i in (pairing.base.index - 1, pairing.base.index + 1)
-                if 0 <= i < len(story.paras) and story.paras[i].key not in paired]
+        near = []
+        for step in (-1, 1):
+            i = pairing.base.index + step
+            while 0 <= i < len(story.paras) and story.paras[i].key not in paired and abs(i - pairing.base.index) <= SPLIT_PARTS:
+                near.append(story.paras[i])
+                i += step
     else:
         # Joined: the paragraphs the clauses beside it pair with.
         name, number = old.key.rsplit(":", 1)
@@ -184,7 +236,7 @@ def _other_part(old, start, end, pairing, pairings, current, paired):
     whole, words = normalize(old.text)[0].strip(), (lambda p: normalize(p.text)[0].strip())
     for now in near:
         # The part is a piece of the clause, or the clause a piece of the paragraph it was joined into.
-        if not (words(now) and words(now) in whole if pairing is not None else whole in words(now)):
+        if not (piece_of(words(now), whole) if pairing is not None else whole in words(now)):
             continue
         other = _pair(now, old)
         if _stands(other, *at):
@@ -201,6 +253,39 @@ def _struck_by(current, para):
     element = para.element(current.stories[para.story])
     mark = next((m for m in element.iter(W + "del", W + "moveFrom") if m.get(W + "author")), None)
     return mark.get(W + "author") if mark is not None else None
+
+
+def _moved_open(current, para, current_paras, author):
+    """(who, where) when somebody other than ``author`` struck ``para`` out with tracking and has it, perhaps reworded, in
+    a paragraph they added elsewhere, still open: their move. None otherwise."""
+    mover = _struck_by(current, para)
+    if mover in (None, author):
+        return None
+    words = _wording(para.original)
+    fresh = [(p.text, p) for p in current_paras.values() if p.key != para.key and p.text.strip() and not p.original.strip()]
+    there = next((p for _, p in fresh if words and _wording(p.text) == words), None)
+    if there is None and len(words.split()) > 1:
+        found = nearest(para.original, fresh)
+        there = found[1] if found else None
+    return (mover, there) if there is not None else None
+
+
+def _cells_of(current, first):
+    """The words of each cell of the row ``first`` (its first paragraph) is in."""
+    story = current.stories[first.story]
+    row = next(first.element(story).iterancestors(W + "tr"))
+    return [_wording(" ".join(p.text for p in story.paras if p.in_table and next(p.element(story).iterancestors(W + "tr")) is row
+                              and next(p.element(story).iterancestors(W + "tc")) is cell)) for cell in row.iter(W + "tc")]
+
+
+def _rows_alike(mine, theirs):
+    """Two rows' cells (lists of words): the same, or one row repriced or renamed: the same first cell, or all but one
+    of three or more cells the same."""
+    if mine == theirs:
+        return True
+    if len(mine) != len(theirs) or len(mine) < 2:
+        return False
+    return bool(mine[0]) and mine[0] == theirs[0] or len(mine) >= 3 and sum(a != b for a, b in zip(mine, theirs)) <= 1
 
 
 def _current_rows(current):
@@ -225,10 +310,13 @@ def _held_splits(changes, pairings, base, current):
     its new paragraph, reported instead."""
     held, out = set(), []
     for e in changes.edits:
-        if not isinstance(e, Edit) or e.relink or e.text or e.start >= e.end or (pairing := pairings.get(e.para_key)) is None:
+        if not isinstance(e, Edit) or e.relink or len(e.text.split()) > 1 or e.start >= e.end or (pairing := pairings.get(e.para_key)) is None:
             continue
         words = normalize(pairing.copy.text[e.start:e.end])[0].strip()
-        split = next((i for i in changes.edits if isinstance(i, ParaInsert) and words and words in normalize(i.text)[0]), None)
+        # Put in a new paragraph, perhaps reworded where it was cut off, or across several (split in three).
+        inserts = [i for i in changes.edits if isinstance(i, ParaInsert) and i.kind == "para"]
+        new = " ".join(normalize(i.text)[0] for i in inserts)
+        split = next((i for i in inserts if words and piece_of(normalize(i.text)[0], words)), None) if words and piece_of(words, new) else None
         if split is None:
             continue
         cs, ce = pairing.base_position(e.start), pairing.base_position(e.end, end=True)
@@ -495,6 +583,7 @@ def _carry_layout(out, item, pairing, base, current):
 def _carry_others(out, changes, pairings, names, base, current):
     used = set()
     paired = {pg.base.key for pg in pairings.values()}
+    current_paras = {p.key: p for story in current.stories.values() for p in story.paras}
     for item in changes.others:
         pairing = pairings.get(item.para_key)
         if isinstance(item, (NoteInsert, Format)) and item.story in base.stories:
@@ -511,6 +600,14 @@ def _carry_others(out, changes, pairings, names, base, current):
             # The clause reads like others around a part only one version has: it can't be told which of them it is now.
             out.unplaced.append(replace(unplaced_change(item), story=pairing.base.story, para_key=None,
                                         detail="the clause reads like others nearby, so where it is now is unclear"))
+        elif isinstance(item, NoteInsert) and (moved := _moved_open(current, pairing.base, current_paras, item.author)):
+            # Somebody struck the clause out and put it elsewhere, still open: the note would stay at the old place.
+            out.unplaced.append(replace(unplaced_change(item), story=pairing.base.story, para_key=moved[1].key,
+                                        detail=f"{moved[0]} has moved this clause"))
+        elif isinstance(item, NoteInsert) and (who := _struck_by(current, pairing.base)):
+            # All its words are struck out with tracking: the note would stand on nothing.
+            out.unplaced.append(replace(unplaced_change(item), story=pairing.base.story, para_key=pairing.base.key,
+                                        detail=f"{who} has struck this clause out"))
         elif isinstance(item, (Format, NoteInsert)) and _in_struck_row(current, pairing.base.story, pairing.base.key):
             # The current version takes the whole row out with tracking: what is added to it would go out with it.
             out.unplaced.append(replace(unplaced_change(item), story=pairing.base.story, para_key=pairing.base.key,
@@ -768,6 +865,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
     for e in changes.edits:
         if isinstance(e, ParaDelete) and e.row and e.para_key in base_paras:
             row_words.setdefault(e.row, []).append(base_paras[e.para_key].text)
+    row_cells = {k: [_wording(t) for t in v] for k, v in row_words.items()}
     row_words = {k: _wording(" | ".join(v)) for k, v in row_words.items()}
     out.unplaced.extend(told)
     paired = {pg.base.key for pg in pairings.values()}
@@ -786,11 +884,25 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                 out.unplaced.append(Unplaced(changes.input, item.author, item.story, before.get(item.after_key), item.text, "paragraph removed since"))
                 continue
             after = before.get(item.after_key) if item.after_key else None
+            if item.kind == "table" and (struck := next((who for words, _, who, _ in current_rows if who not in (None, item.author)
+                                                         and words and f" {words} " in f" {_wording(item.text)} "), None)):
+                # A table this person put in has a row somebody struck out since, still open: it would come back.
+                out.unplaced.append(Unplaced(changes.input, item.author, item.story, after, item.text, f"Change by {item.author}",
+                                             f"{struck} has deleted or moved a row of this table since"))
+                continue
             if item.kind == "row" and (struck := next((who for words, _, who, _ in current_rows if who not in (None, item.author) and words == _wording(item.text)), None)) \
                     and _wording(item.text) in row_words.values():
                 # This person moved the row; since, somebody struck it out.
                 out.unplaced.append(Unplaced(changes.input, item.author, item.story, after, item.text, f"Move change by {item.author}", f"{struck} deleted this row"))
                 continue
+            if item.kind == "para" and (from_ := moved_from.get(_wording(item.text))) is not None \
+                    and (gone_now := pairings.get(from_.para_key)) is not None \
+                    and (moved := _moved_open(current, gone_now.base, current_paras, item.author)):
+                mover, there = moved
+                if not any(p.key == there.key for b in added.get((item.story, after), []) for p in _paras_of(b)):
+                    out.unplaced.append(Unplaced(changes.input, item.author, item.story, after, item.text, f"Move change by {item.author}",
+                                                 f"{mover} has moved it too, elsewhere"))
+                    continue
             if item.kind == "para" and (from_ := moved_from.get(_wording(item.text))) is not None:
                 gone_now = pairings.get(from_.para_key)
                 struck = gone_now is not None and getattr(gone_now.base, "struck_out", False) and gone_now.base.mark_deleted_by not in (None, item.author) \
@@ -879,22 +991,22 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         if isinstance(item, ParaDelete) and item.row == item.para_key and item.row in row_words and row_words[item.row] not in put_back:
             mine = row_words[item.row]
             struck = next((who for words, first, who, _ in current_rows if first.key == now.key and who not in (None, item.author)), None)
-            there = next((first for words, first, who, _ in current_rows if who is None and words == mine and first.key != now.key), None)
+            cells = row_cells.get(item.row, [])
+            there = next((first for words, first, who, put in current_rows if who is None and first.key != now.key
+                          and (words == mine or put == struck and _rows_alike(cells, _cells_of(current, first)))), None)
             if struck and there is not None:
                 out.unplaced.append(Unplaced(changes.input, item.author, there.story, there.key, mine, "deleted",
                                              f"{struck} moved this row, so it is also in its new place"))
                 continue
-        if isinstance(item, ParaDelete) and not item.row and (mover := _struck_by(current, now)) not in (None, item.author) \
-                and _wording(pairing.copy.text) not in put_back:
+        if isinstance(item, ParaDelete) and not item.row and (moved := _moved_open(current, now, current_paras, item.author)):
+            if _wording(pairing.copy.text) in put_back:
+                continue  # this person moved it too: where they put it decides
             # Somebody struck it out with tracking and has it somewhere else, still open: they moved it. Taking it out
             # here leaves it there.
-            words = _wording(pairing.copy.text)
-            there = next((p for p in current_paras.values() if p.key != now.key and words and _wording(p.text) == words
-                          and p.text and not p.original), None)
-            if there is not None:
-                out.unplaced.append(Unplaced(changes.input, item.author, there.story, there.key, pairing.copy.text, "deleted",
-                                             f"{mover} moved this clause, so it is also in its new place"))
-                continue
+            mover, there = moved
+            out.unplaced.append(Unplaced(changes.input, item.author, there.story, there.key, pairing.copy.text, "deleted",
+                                         f"{mover} moved this clause, so it is also in its new place"))
+            continue
         if isinstance(item, ParaDelete):
             placed = replace(item, para_key=now.key, row=(before.get(item.row) or now.key) if item.row else None)
             # A footnote of the clause has changed since: taking the clause out would take that change with it.

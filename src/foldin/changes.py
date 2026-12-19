@@ -481,6 +481,16 @@ def nearest(text, rows):
     return likely[-at] if score >= MOVED_SIMILARITY else None
 
 
+def piece_of(part, whole):
+    """Is ``part`` a piece of ``whole``, perhaps reworded where it was cut off (a new sentence, a word changed)?"""
+    if not part:
+        return False
+    if part in whole:
+        return True
+    mine, theirs = WORD.findall(part.lower()), set(WORD.findall(whole.lower()))
+    return len(mine) >= 4 and sum(w in theirs for w in mine) >= 0.7 * len(mine)
+
+
 # Two people's changes this many unchanged words apart, or fewer, are changes to one phrase.
 NEAR_WORDS = 2
 WORD = re.compile(r"\w+")

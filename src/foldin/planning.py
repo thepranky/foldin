@@ -34,6 +34,7 @@ from foldin.changes import (
     normalize,
     note_layout,
     para_index,
+    piece_of,
     unplaced_change,
 )
 from foldin.formatting import Setting, appearance, describe
@@ -735,12 +736,14 @@ def plan(current, changesets, inputs) -> MergePlan:
     # they put in. What is anchored in those words has no place yet: their new paragraph is only there once written.
     def moved_out(key, start, end, who):
         for e in placed:
-            if not isinstance(e, Edit) or e.relink or e.text.strip() or e.para_key != key or e.input == who or key not in paras:
+            if not isinstance(e, Edit) or e.relink or len(e.text.split()) > 1 or e.para_key != key or e.input == who or key not in paras:
                 continue
             # A point at the very end, after the last words taken out, is in them too.
             if (e.start < start < e.end or start == e.end == len(paras[key].text)) if start == end else (e.start <= start and end <= e.end):
                 words = normalize(paras[key].text[e.start:e.end])[0].strip()
-                if words and any(isinstance(i, ParaInsert) and i.input == e.input and words in normalize(i.text)[0] for i in placed):
+                # The words cut off, perhaps reworded where the clause was cut, in the new paragraphs of the same person.
+                new = " ".join(normalize(i.text)[0] for i in placed if isinstance(i, ParaInsert) and i.input == e.input)
+                if words and new and piece_of(words, new):
                     return e.author
         # Or the whole clause taken out, and its words typed into the one beside it.
         words = normalize(paras[key].text)[0].strip() if key in paras else ""
