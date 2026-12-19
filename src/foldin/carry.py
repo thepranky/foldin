@@ -131,6 +131,118 @@ def _in_struck_row(current, story, key, below=None):
                for row in rows)  # a table in a cell goes out with its row
 
 
+def _width(row):
+    """How many grid columns a table row covers."""
+    spans = [c.find(f"{W}tcPr/{W}gridSpan") for c in row if c.tag == W + "tc"]
+    grid = sum(int(span.get(W + "val", "1")) if span is not None else 1 for span in spans)
+    return grid + sum(int(n.get(W + "val", "0")) for n in row.iterfind(f"{W}trPr/*") if n.tag in (W + "gridBefore", W + "gridAfter"))
+
+
+def _columns_differ(current, story, key, item):
+    """Whether a new row from a copy has another number of columns than the row of the current version it goes beside:
+    the current version added or took out a column since, so its cells would stand under other headings."""
+    view = current.stories[story]
+    para = next((p for p in view.paras if p.key == key), None)
+    if para is None:
+        return False
+    row = next((r for r in para.element(view).iterancestors(W + "tr") if len(list(r.iterancestors(W + "tbl"))) == item.depth), None)
+    if row is None:
+        return False
+    return _width(etree.fromstring(item.source_xml)) != _width(row)
+
+
+def _pair(now, old):
+    nb, ib = normalize(now.text)
+    nc, ic = normalize(old.text)
+    return Pairing(now, old, nb, ib, nc, ic, char_opcodes(nb, nc, _before_review(now, ib)), False)
+
+
+def _stands(pairing, start, end):
+    """Do the old words at [start, end), or the point ``start``, stand unchanged in the pairing's current paragraph?"""
+    for r in _regions(pairing):
+        if (r[0] < start < r[1]) if start == end else (start < r[1] and r[0] < end):
+            return False
+    return True
+
+
+def _other_part(old, start, end, pairing, pairings, current, paired):
+    """A clause split in two since, or joined to the one beside it: the current paragraph the old words at [start, end)
+    stand in now, when it is not the one the clause pairs with. A pairing of the old clause with it, or None."""
+    # A point stands where the letter before it does.
+    at = (max(0, start - 1), start) if start == end else (start, end)
+    if not old.text.strip() or not at[0] < at[1] or pairing is not None and _stands(pairing, *at):
+        return None
+    if pairing is not None:
+        # Split: the paragraph beside the one it pairs with, which pairs with nothing.
+        story = current.stories[pairing.base.story]
+        near = [story.paras[i] for i in (pairing.base.index - 1, pairing.base.index + 1)
+                if 0 <= i < len(story.paras) and story.paras[i].key not in paired]
+    else:
+        # Joined: the paragraphs the clauses beside it pair with.
+        name, number = old.key.rsplit(":", 1)
+        near = [pairings[k].base for k in (f"{name}:{int(number) - 1}", f"{name}:{int(number) + 1}") if k in pairings]
+    whole, words = normalize(old.text)[0].strip(), (lambda p: normalize(p.text)[0].strip())
+    for now in near:
+        # The part is a piece of the clause, or the clause a piece of the paragraph it was joined into.
+        if not (words(now) and words(now) in whole if pairing is not None else whole in words(now)):
+            continue
+        other = _pair(now, old)
+        if _stands(other, *at):
+            return other
+    return None
+
+
+def _struck_by(current, para):
+    """Who struck all the words of a paragraph out with tracking, if somebody did."""
+    if para.text.strip() or not para.original.strip():
+        return None
+    if para.mark_deleted_by:
+        return para.mark_deleted_by
+    element = para.element(current.stories[para.story])
+    mark = next((m for m in element.iter(W + "del", W + "moveFrom") if m.get(W + "author")), None)
+    return mark.get(W + "author") if mark is not None else None
+
+
+def _current_rows(current):
+    """[(words, first paragraph, who struck the row out with tracking or None, who put it in with tracking or None)]"""
+    rows = {}
+    for story in current.stories.values():
+        for para in story.paras:
+            if para.in_table:
+                row = next(para.element(story).iterancestors(W + "tr"))
+                rows.setdefault(row, []).append(para)
+    out = []
+    for row, paras in rows.items():
+        struck, put = row.find(f"{W}trPr/{W}del"), row.find(f"{W}trPr/{W}ins")
+        words = _wording(" | ".join((p.original if struck is not None else p.text) for p in paras))
+        out.append((words, paras[0], struck.get(W + "author") if struck is not None else None, put.get(W + "author") if put is not None else None))
+    return out
+
+
+def _held_splits(changes, pairings, base, current):
+    """A clause this person split in two (words taken out, and put in a new paragraph after it) whose moved words have a
+    note or comment since that the old version had not: the split would leave it behind. {id(item)}: the deletion and
+    its new paragraph, reported instead."""
+    held, out = set(), []
+    for e in changes.edits:
+        if not isinstance(e, Edit) or e.relink or e.text or e.start >= e.end or (pairing := pairings.get(e.para_key)) is None:
+            continue
+        words = normalize(pairing.copy.text[e.start:e.end])[0].strip()
+        split = next((i for i in changes.edits if isinstance(i, ParaInsert) and words and words in normalize(i.text)[0]), None)
+        if split is None:
+            continue
+        cs, ce = pairing.base_position(e.start), pairing.base_position(e.end, end=True)
+        old_notes = sum(1 for n in pairing.copy.notes if e.start <= n.offset <= e.end)
+        new_notes = sum(1 for n in pairing.base.notes if cs <= n.offset <= ce)
+        old_said = Counter((c.author, normalize(c.text)[0]) for c in base.comments if c.para_key == e.para_key and e.start <= c.start and c.end <= e.end)
+        new_said = Counter((c.author, normalize(c.text)[0]) for c in current.comments if c.para_key == pairing.base.key and cs <= c.start and c.end <= ce)
+        if new_notes > old_notes or new_said - old_said:
+            held |= {id(e), id(split)}
+            out.append(Unplaced(changes.input, e.author, pairing.base.story, pairing.base.key, split.text, f"Change by {e.author}",
+                                "the words split off into a new paragraph have a note or comment since"))
+    return held, out
+
+
 def _regions(pairing):
     """Changed regions as (old_start, old_end, current_start, current_end) raw offsets."""
     old_length, current_length = len(pairing.copy.text), len(pairing.base.text)
@@ -382,8 +494,13 @@ def _carry_layout(out, item, pairing, base, current):
 
 def _carry_others(out, changes, pairings, names, base, current):
     used = set()
+    paired = {pg.base.key for pg in pairings.values()}
     for item in changes.others:
         pairing = pairings.get(item.para_key)
+        if isinstance(item, (NoteInsert, Format)) and item.story in base.stories:
+            # In a part of the clause that is a paragraph of its own now, split off or joined to another.
+            at = (item.offset, item.offset) if isinstance(item, NoteInsert) else (item.start, item.end)
+            pairing = _other_part(_old_para(base, item.para_key), *at, pairing, pairings, current, paired) or pairing
         if isinstance(item, NoteDelete) and item.note_story not in names:
             # Gone from the current version too, unless it is there rewritten: as many notes as before in the clause.
             if pairing is None or len(pairing.base.notes) < len(_old_para(base, item.para_key).notes):
@@ -509,7 +626,7 @@ def _wording(text):
     return " ".join(w.lower() for w in WORD.findall(normalize(text)[0]))
 
 
-def _still_there(gone, row_of, base, base_paras, pairings, current):
+def _still_there(gone, row_of, base, base_paras, pairings, current, own=()):
     """Deletions of words the current version still has, more times than the clauses or rows paired with them: it
     has them somewhere else, moved, sorted or split since. {id(item): the current paragraph they begin}"""
     now = _rows_and_paras(current, [p for story in current.stories.values() for p in story.paras])
@@ -521,8 +638,9 @@ def _still_there(gone, row_of, base, base_paras, pairings, current):
     out = {}
     for item in gone:
         words = _wording(" | ".join(row_of[item.row]) if item.row else base_paras[item.para_key].text)
-        # A one-word label ("Name:") comes and goes without being moved: taking it out is no move.
-        if len(words.split()) > 1 and len(left.get(words, ())) > kept[words]:
+        # A one-word label ("Name:") comes and goes without being moved: taking it out is no move, unless this person
+        # put it back somewhere too.
+        if (len(words.split()) > 1 or words in own) and len(left.get(words, ())) > kept[words]:
             out[id(item)] = left[words][-1]
     return out
 
@@ -546,7 +664,8 @@ def _carry_moved(out, gone, changes, base, base_paras, added, current, pairings=
         if para.in_table:
             table_rows.setdefault(next(para.element(base.stories[para.story]).iterancestors(W + "tr")), []).append(para.text)
     old |= {normalize(" | ".join(cells))[0] for cells in table_rows.values()}
-    elsewhere = _still_there(gone, row_of, base, base_paras, pairings or {}, current)
+    own = {_wording(i.text) for i in changes.edits if isinstance(i, ParaInsert)}
+    elsewhere = _still_there(gone, row_of, base, base_paras, pairings or {}, current, own)
     reported = set()
     likely = {}  # (the block, its words, did the old version have them, is it a row or table)
     for row in blocks:
@@ -559,8 +678,20 @@ def _carry_moved(out, gone, changes, base, base_paras, added, current, pairings=
         kinds = [row for row, plain, stood, cells in likely.values() if cells == bool(item.row) and (not stood or plain == wanted)]
         moved = nearest(text, kinds)
         if moved is None:
-            own = {_wording(i.text) for i in changes.edits if isinstance(i, ParaInsert)}
-            if (now := elsewhere.get(id(item))) is not None and (not item.row or item.row not in reported) and _wording(text) not in own:
+            now = elsewhere.get(id(item))
+            if now is not None and _wording(text) in own and not item.row:
+                # This person moved it too, and the current version has it somewhere else already: theirs would be a second.
+                mine = next((i for i in out.edits if isinstance(i, ParaInsert) and i.kind == "para" and _wording(i.text) == _wording(text)), None)
+                if mine is not None:
+                    out.edits[:] = [i for i in out.edits if i is not mine]
+                    story = current.stories[now.story]
+                    if (mine.after_key, mine.before) != (story.paras[now.index - 1].key if now.index else None, False):
+                        out.unplaced.append(Unplaced(item.input, item.author, now.story, now.key, text, f"Move change by {item.author}",
+                                                     "the current version has moved it too"))
+                    else:
+                        out.duplicates += 1
+                continue
+            if now is not None and (not item.row or item.row not in reported) and _wording(text) not in own:
                 # Not among what was added since, but there: moved with its table, sorted, or split off. Not to be lost.
                 reported.add(item.row)
                 out.unplaced.append(Unplaced(item.input, item.author, now.story, now.key, text, "deleted", "the current version has it somewhere else"))
@@ -626,9 +757,25 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                     changes.ignored)
     _carry_others(out, changes, pairings, names, base, current)
     lost, by_para, reached, gone, fresh, waiting, led = {}, {}, {}, [], [], {}, {}
+    held, told = _held_splits(changes, pairings, base, current)
+    # Clauses this person took out, by their words: one put in again elsewhere is moved.
+    moved_from = {_wording(base_paras[e.para_key].text): e for e in changes.edits
+                  if isinstance(e, ParaDelete) and not e.row and e.para_key in base_paras and len(_wording(base_paras[e.para_key].text).split()) > 1}
+    skipped = set()
+    put_back = {_wording(t) for e in changes.edits if isinstance(e, ParaInsert) for t in (e.texts or (e.text,))}
+    current_rows = _current_rows(current)
+    row_words = {}  # the rows this person took out: their words
+    for e in changes.edits:
+        if isinstance(e, ParaDelete) and e.row and e.para_key in base_paras:
+            row_words.setdefault(e.row, []).append(base_paras[e.para_key].text)
+    row_words = {k: _wording(" | ".join(v)) for k, v in row_words.items()}
+    out.unplaced.extend(told)
+    paired = {pg.base.key for pg in pairings.values()}
     sequence = {}
     new_keys = {p.key for rows in added.values() for b in rows for p in _paras_of(b)}  # all the current version added, before any is matched
     for item in changes.edits:
+        if id(item) in held or id(item) in skipped:
+            continue
         if isinstance(item, ParaInsert) and item.story not in names:
             out.unplaced.append(Unplaced(changes.input, item.author, item.story, None, item.text, "paragraph removed since"))
             continue
@@ -639,13 +786,36 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                 out.unplaced.append(Unplaced(changes.input, item.author, item.story, before.get(item.after_key), item.text, "paragraph removed since"))
                 continue
             after = before.get(item.after_key) if item.after_key else None
+            if item.kind == "row" and (struck := next((who for words, _, who, _ in current_rows if who not in (None, item.author) and words == _wording(item.text)), None)) \
+                    and _wording(item.text) in row_words.values():
+                # This person moved the row; since, somebody struck it out.
+                out.unplaced.append(Unplaced(changes.input, item.author, item.story, after, item.text, f"Move change by {item.author}", f"{struck} deleted this row"))
+                continue
+            if item.kind == "para" and (from_ := moved_from.get(_wording(item.text))) is not None:
+                gone_now = pairings.get(from_.para_key)
+                struck = gone_now is not None and getattr(gone_now.base, "struck_out", False) and gone_now.base.mark_deleted_by not in (None, item.author) \
+                    and not any(p.text and not p.original and _wording(p.text) == _wording(item.text) for p in current_paras.values())
+                # Taken out: nothing like it is left anywhere, moved or reworded (that is another matter, reported as such).
+                if struck or gone_now is None and nearest(item.text, [(p.text, p) for p in current_paras.values() if p.text.strip()]) is None:
+                    # This person moved it; since, somebody struck it out, or the current version took it out.
+                    who = f"{gone_now.base.mark_deleted_by} deleted this clause" if struck else "the current version has taken this clause out"
+                    out.unplaced.append(Unplaced(changes.input, item.author, item.story, after, item.text, f"Move change by {item.author}", who))
+                    skipped.add(id(from_))
+                    continue
             if item.depth and after is not None and (item.kind in ("para", "table") and _in_struck_row(current, item.story, after)
                                                      or item.kind == "row" and _in_struck_row(current, item.story, after, item.depth)):
                 # The current version takes the whole row out with tracking: the new clause would go out with it.
                 out.unplaced.append(Unplaced(changes.input, item.author, item.story, after, item.text, f"Change by {item.author}",
                                              "the current version deletes this row with tracking"))
                 continue
+            if item.kind == "row" and after is not None and _columns_differ(current, item.story, after, item):
+                out.unplaced.append(Unplaced(changes.input, item.author, item.story, after, item.text, f"Change by {item.author}",
+                                             "the current version has other columns in this table"))
+                continue
             gap = (item.story, after)
+            if gap not in added and after in new_keys:
+                # After a clause the current version added itself: the same gap as that clause, where this may be already.
+                gap = next((g for g, blocks in added.items() for b in blocks if any(p.key == after for p in _paras_of(b))), gap)
             leading = None
             if item.before and after is not None:
                 # First in a table, a cell or the document: what the current version put first there is beside it.
@@ -678,6 +848,11 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             out.unplaced.extend(_unlike(item, same, current))
             continue
         pairing = pairings.get(item.para_key)
+        part = None
+        if isinstance(item, Edit) and not item.relink and item.para_key in base_paras:
+            # In a part of the clause that is a paragraph of its own now, split off or joined to another.
+            part = _other_part(base_paras[item.para_key], item.start, item.end, pairing, pairings, current, paired)
+            pairing = part or pairing
         if pairing is None:
             if isinstance(item, Edit) and item.relink:
                 out.unplaced.append(replace(unplaced_change(item), para_key=None))
@@ -701,6 +876,25 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
                                          f"Change by {item.author}", "the current version deletes this note's number with tracking"))
             continue
         regions = _regions(pairing)
+        if isinstance(item, ParaDelete) and item.row == item.para_key and item.row in row_words and row_words[item.row] not in put_back:
+            mine = row_words[item.row]
+            struck = next((who for words, first, who, _ in current_rows if first.key == now.key and who not in (None, item.author)), None)
+            there = next((first for words, first, who, _ in current_rows if who is None and words == mine and first.key != now.key), None)
+            if struck and there is not None:
+                out.unplaced.append(Unplaced(changes.input, item.author, there.story, there.key, mine, "deleted",
+                                             f"{struck} moved this row, so it is also in its new place"))
+                continue
+        if isinstance(item, ParaDelete) and not item.row and (mover := _struck_by(current, now)) not in (None, item.author) \
+                and _wording(pairing.copy.text) not in put_back:
+            # Somebody struck it out with tracking and has it somewhere else, still open: they moved it. Taking it out
+            # here leaves it there.
+            words = _wording(pairing.copy.text)
+            there = next((p for p in current_paras.values() if p.key != now.key and words and _wording(p.text) == words
+                          and p.text and not p.original), None)
+            if there is not None:
+                out.unplaced.append(Unplaced(changes.input, item.author, there.story, there.key, pairing.copy.text, "deleted",
+                                             f"{mover} moved this clause, so it is also in its new place"))
+                continue
         if isinstance(item, ParaDelete):
             placed = replace(item, para_key=now.key, row=(before.get(item.row) or now.key) if item.row else None)
             # A footnote of the clause has changed since: taking the clause out would take that change with it.
@@ -718,7 +912,7 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
         # One person at a time: a combined draft holds several people's changes, and each keeps their own version.
         row = (item, hit)
         sequence[id(row)] = len(sequence)  # where it is in the copy, for wordings that gather several people's rows
-        by_para.setdefault((item.para_key, item.author), (pairing, []))[1].append(row)
+        by_para.setdefault((item.para_key if part is None else f"{item.para_key}>{now.key}", item.author), (pairing, []))[1].append(row)
     _carry_moved(out, gone, changes, base, base_paras, added, current, pairings)
     _rival_clauses(out, fresh, added, base_paras, pairings, current)
     _drop_returns(out, current_paras, current)
@@ -790,12 +984,18 @@ def carry(changes: ChangeSet, base, current) -> ChangeSet:
             on_words.setdefault((c.para_key, current_paras[c.para_key].text[c.start:c.end], c.author, normalize(c.text)[0]), []).append(c)
     for comment in changes.comments:
         pairing = pairings.get(comment.para_key)
+        part = None
+        if comment.para_key in base_paras and not comment.ends_in and not comment.on_struck:
+            part = _other_part(base_paras[comment.para_key], comment.start, comment.end, pairing, pairings, current, paired)
+            pairing = part or pairing
         if pairing is not None and pairing.doubtful:
             out.unplaced.append(Unplaced(changes.input, comment.ref.author, pairing.base.story, None, comment.ref.text,
                                          f"Comment by {comment.ref.author}", "the clause reads like others nearby, so where it is now is unclear"))
             continue
         if pairing is not None:
-            start = pairing.base_position(comment.start)
+            # In a clause joined into another since, words of the other one may come first: it starts after them.
+            # On old words: after any words the current version has put in just before them.
+            start = pairing.base_position(comment.start, end=part is not None or comment.start < comment.end)
             end = max(start, pairing.base_position(comment.end, end=True))
             said = (comment.ref.author, normalize(comment.ref.text)[0])
             # The current version's comment on those words, where they go in: not the same words elsewhere.

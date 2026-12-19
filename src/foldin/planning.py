@@ -731,8 +731,34 @@ def plan(current, changesets, inputs) -> MergePlan:
             kind = e.story.split(":")[0]
             unplaced.append(Unplaced(e.input, e.author, e.story, key, wording, f"Change to a {kind} by {e.author}",
                                      f"the clause with this {kind} was deleted"))
+    # A clause another person split in two, or joined to the next: the words they take out of it stand in a paragraph
+    # they put in. What is anchored in those words has no place yet: their new paragraph is only there once written.
+    def moved_out(key, start, end, who):
+        for e in placed:
+            if not isinstance(e, Edit) or e.relink or e.text.strip() or e.para_key != key or e.input == who or key not in paras:
+                continue
+            # A point at the very end, after the last words taken out, is in them too.
+            if (e.start < start < e.end or start == e.end == len(paras[key].text)) if start == end else (e.start <= start and end <= e.end):
+                words = normalize(paras[key].text[e.start:e.end])[0].strip()
+                if words and any(isinstance(i, ParaInsert) and i.input == e.input and words in normalize(i.text)[0] for i in placed):
+                    return e.author
+        # Or the whole clause taken out, and its words typed into the one beside it.
+        words = normalize(paras[key].text)[0].strip() if key in paras else ""
+        for e in placed:
+            if isinstance(e, ParaDelete) and e.para_key == key and e.input != who and words and any(
+                    isinstance(i, Edit) and i.input == e.input and i.para_key != key and words in normalize(i.text)[0] for i in placed):
+                return e.author
+        return None
+
+    for comment in list(comments):
+        if comment.start < comment.end and (by := moved_out(comment.para_key, comment.start, comment.end, comment.input)):
+            comments.remove(comment)
+            unplaced.append(Unplaced(comment.input, comment.ref.author, comment.story, comment.para_key, comment.ref.text,
+                                     f"Comment by {comment.ref.author}", f"{by} moved the words it is on to a new paragraph"))
     for item in others:
-        if isinstance(item, NoteInsert):
+        if isinstance(item, NoteInsert) and (by := moved_out(item.para_key, item.offset, item.offset, item.input)):
+            reported.append(item)
+        elif isinstance(item, NoteInsert):
             # A footnote can't go in a clause that somebody else takes out.
             (reported if any(e.para_key == item.para_key and e.input != item.input for e in dropped) else placed).append(item)
         elif isinstance(item, NoteDelete):
