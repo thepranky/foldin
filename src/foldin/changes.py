@@ -1498,7 +1498,7 @@ def _control_spans(para):
     runs = para.runs
     first = next((r for r in runs if r is not None), None)
     element = next(first.iterancestors(W + "p"), None) if first is not None else None
-    if element is None:
+    if element is None or next(element.iter(W + "sdt"), None) is None:  # most paragraphs have none: no need to read on
         return []
     order = {node: k for k, node in enumerate(element.iter())}
     # Once over the letters: the controls around each one's run, and where each run stands.
